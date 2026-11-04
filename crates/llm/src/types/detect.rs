@@ -540,7 +540,7 @@ mod lookups {
 	pub const MAX_TOKENS: [&[&str]; 2] = [&["max_completion_tokens"], &["max_tokens"]];
 	pub const ENCODING_FORMAT: [&[&str]; 1] = [&["encoding_format"]];
 	pub const DIMENSIONS: [&[&str]; 1] = [&["dimensions"]];
-	pub const USAGE_INPUT_TOKENS: [&[&str]; 8] = [
+	pub const USAGE_INPUT_TOKENS: [&[&str]; 9] = [
 		&["usage", "input_tokens"],
 		&["message", "usage", "input_tokens"],
 		// Responses streaming
@@ -550,13 +550,15 @@ mod lookups {
 		&["usage", "inputTokens"],
 		// Bedrock invoke
 		&["metadata", "usage", "inputTokens"],
+		// Bedrock invoke stream, any model format
+		&["amazon-bedrock-invocationMetrics", "inputTokenCount"],
 		// Gemini generateContent
 		&["usageMetadata", "promptTokenCount"],
 		// Gemini generateContent via Cloud Code, which wraps the payload in a
 		// `response` envelope
 		&["response", "usageMetadata", "promptTokenCount"],
 	];
-	pub const USAGE_OUTPUT_TOKENS: [&[&str]; 7] = [
+	pub const USAGE_OUTPUT_TOKENS: [&[&str]; 8] = [
 		&["usage", "output_tokens"],
 		// Responses streaming
 		&["response", "usage", "output_tokens"],
@@ -565,6 +567,8 @@ mod lookups {
 		&["usage", "outputTokens"],
 		// Bedrock invoke
 		&["metadata", "usage", "outputTokens"],
+		// Bedrock invoke stream, any model format
+		&["amazon-bedrock-invocationMetrics", "outputTokenCount"],
 		// Gemini generateContent
 		&["usageMetadata", "candidatesTokenCount"],
 		// Gemini generateContent via Cloud Code
@@ -617,7 +621,7 @@ mod lookups {
 		// Completions
 		&["usage", "completion_tokens_details", "reasoning_tokens"],
 	];
-	pub const CACHE_CREATION_INPUT_TOKENS: [&[&str]; 7] = [
+	pub const CACHE_CREATION_INPUT_TOKENS: [&[&str]; 8] = [
 		// Responses
 		&["usage", "input_tokens_details", "cache_write_tokens"],
 		// Responses streaming
@@ -635,6 +639,10 @@ mod lookups {
 		&["usage", "cacheWriteInputTokens"],
 		// Bedrock invoke
 		&["metadata", "usage", "cacheWriteInputTokensCount"],
+		&[
+			"amazon-bedrock-invocationMetrics",
+			"cacheWriteInputTokenCount",
+		],
 	];
 	pub const CACHE_CREATION_12H_INPUT_TOKENS: [&[&str]; 2] = [
 		// Responses
@@ -653,7 +661,7 @@ mod lookups {
 			"ttl_12h_tokens",
 		],
 	];
-	pub const CACHED_INPUT_TOKENS: [&[&str]; 7] = [
+	pub const CACHED_INPUT_TOKENS: [&[&str]; 8] = [
 		// Message
 		&["usage", "cache_read_input_tokens"],
 		&["message", "usage", "cache_read_input_tokens"],
@@ -666,6 +674,10 @@ mod lookups {
 		&["usage", "cacheReadInputTokens"],
 		// Bedrock invoke
 		&["metadata", "usage", "cacheReadInputTokenCount"],
+		&[
+			"amazon-bedrock-invocationMetrics",
+			"cacheReadInputTokenCount",
+		],
 	];
 	pub const SERVICE_TIER: [&[&str]; 3] = [
 		// Completions
