@@ -129,6 +129,11 @@ pub enum BackendAuthError {
 	Local(anyhow::Error),
 	#[error(transparent)]
 	CredentialProvider(anyhow::Error),
+	/// The provider refused the gateway's own deployment identity, for example a
+	/// revoked workload identity. Kept apart from gateway and provider faults so a
+	/// caller can tell a credential that no longer works from an outage.
+	#[error(transparent)]
+	Rejected(anyhow::Error),
 }
 
 impl BackendAuthError {
@@ -138,6 +143,10 @@ impl BackendAuthError {
 
 	fn credential_provider(error: impl Into<anyhow::Error>) -> Self {
 		Self::CredentialProvider(error.into())
+	}
+
+	fn rejected(error: impl Into<anyhow::Error>) -> Self {
+		Self::Rejected(error.into())
 	}
 }
 
