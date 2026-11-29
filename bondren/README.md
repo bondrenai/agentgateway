@@ -39,6 +39,14 @@ List them with `git log --reverse --oneline v1.7.0..bondren/v1.7.0 -- crates`.
 |---|---|---|
 | Add buffered Responses to Anthropic Messages conversion | Derived from [pull request 2662](https://github.com/agentgateway/agentgateway/pull/2662), cut down to non-streaming requests. | Upstream ships a Responses to Messages conversion that passes the conformance kit. The likely one is the shared conversion layer in [pull request 4383](https://github.com/agentgateway/agentgateway/pull/4383). |
 | Keep Anthropic error types when translating errors for OpenAI clients | None yet. It fixes the existing Anthropic to OpenAI error translation, so it can be proposed on its own. | Upstream reports the provider's error type and code itself. |
+| Upstream's Bedrock integration after v1.7.0: thirteen commits cherry-picked unchanged with `-x`, upstream pull requests 4115, 4211, 4199, 4297, 4298, 4299, 4310, 4432, 4449, 4459, 4300, 4420 and 4555. List them with `git log --oneline --grep='cherry picked from' v1.7.0..bondren/v1.7.0`. | All merged upstream. | The next upstream release, which contains them. Do not pick them again on that rebase. |
+| Keep the Responses to Anthropic conversion building on upstream's thinking display field | None. It adapts the conversion patch above to the picked commits. | Dropped with the conversion patch. |
+
+The Bedrock picks change one default: on Bedrock's Runtime endpoint the gateway now calls the
+model's native API where one exists (Anthropic Messages for Claude, the OpenAI APIs for OpenAI
+models) and keeps Converse for the rest, which includes a Responses request to a Claude model.
+`AGENTGATEWAY_BEDROCK_RUNTIME_CONVERSE=true` restores Converse for every Runtime chat request.
+They also raise the AWS SDK crates to the versions upstream locked.
 
 What the conversion does not do: streaming (a streaming Responses request to an Anthropic
 provider is refused, as in upstream v1.7.0), custom and namespaced tools, and the hosted tools.
