@@ -64,6 +64,8 @@ fn base_auth(endpoint: Arc<SimpleBackendReference>) -> OAuthTokenExchangeAuth {
 		},
 		path: "/token".into(),
 		grant_type: OAuthGrantType::TokenExchange,
+		request_encoding: super::TokenRequestEncoding::default(),
+		subject_token_file: None,
 		subject_token: TokenSpec::default(),
 		actor_token: None,
 		audiences: vec![],
@@ -2658,4 +2660,312 @@ async fn dispatch_removes_input_token_locations_before_inserting_output() {
 			.unwrap(),
 		"upstream-token"
 	);
+}
+
+#[tokio::test]
+async fn workload_identity_exchanges_json_for_each_provider() {
+	for (grant, field, extra) in [
+		(
+			OAuthGrantType::TokenExchange,
+			"subject_token",
+			json!({"identity_provider_id": "idp-alpha", "service_account_id": "svc-alpha"}),
+		),
+		(
+			OAuthGrantType::JwtBearer,
+			"assertion",
+			json!({
+				"federation_rule_id": "fdrl_alpha",
+				"organization_id": "org-alpha",
+				"workspace_id": "wrkspc_alpha",
+			}),
+		),
+	] {
+		let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(token_body())).await;
+		let mut a = base_auth(endpoint(&mock));
+		a.grant_type = grant;
+		a.request_encoding = TokenRequestEncoding::Json;
+		let mut request = exchange_req("identity-jwt", TOKEN_TYPE_JWT);
+		request.extra_params = extra
+			.as_object()
+			.unwrap()
+			.iter()
+			.map(|(key, value)| (key.clone(), value.as_str().unwrap().to_string()))
+			.collect();
+		fetch_token(&policy_client(), &a, request).await.unwrap();
+		let sent = mock.received_requests().await.unwrap();
+		assert_eq!(sent[0].headers["content-type"], "application/json");
+		assert!(!sent[0].headers.contains_key("authorization"));
+		let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+		assert_eq!(body[field], "identity-jwt");
+		for (key, value) in extra.as_object().unwrap() {
+			assert_eq!(&body[key], value);
+		}
+		if grant == OAuthGrantType::TokenExchange {
+			assert_eq!(body["grant_type"], GRANT_TYPE_TOKEN_EXCHANGE);
+			assert_eq!(body["subject_token_type"], TOKEN_TYPE_JWT);
+		} else {
+			assert_eq!(body["grant_type"], GRANT_TYPE_JWT_BEARER);
+			assert!(body.get("subject_token_type").is_none());
+		}
+	}
+}
+
+#[tokio::test]
+async fn workload_identity_file_rotates_and_never_uses_request_fallback() {
+	let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(token_body())).await;
+	let file = tempfile::NamedTempFile::new().unwrap();
+	let mut a = base_auth(endpoint(&mock));
+	a.subject_token_file = Some(file.path().to_path_buf());
+	a.subject_token.token_type = OAuthTokenType::Jwt;
+	a.request_encoding = TokenRequestEncoding::Json;
+	a.validate_load().unwrap();
+	let jwt = |subject: &str| {
+		format!(
+			"{}.{}.sig",
+			BASE64_URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+			BASE64_URL_SAFE_NO_PAD.encode(
+				serde_json::to_vec(&json!({
+					"sub": subject,
+					"exp": jsonwebtoken::get_current_timestamp() + 3600,
+				}))
+				.unwrap()
+			)
+		)
+	};
+	let req = ::http::Request::builder()
+		.header("authorization", "Bearer untrusted-fallback")
+		.body(Body::empty())
+		.unwrap();
+	let client = policy_client();
+	let first = jwt("alpha");
+	let rotated = jwt("rotated");
+	for token in [&first, &first, &rotated] {
+		tokio::fs::write(file.path(), format!("{token}\n"))
+			.await
+			.unwrap();
+		let request = a.workload_exchange_request(&req).await.unwrap();
+		assert_eq!(request.subject_token.expose_secret(), token.as_str());
+		fetch_token(&client, &a, request).await.unwrap();
+	}
+	assert_eq!(
+		mock.received_requests().await.unwrap().len(),
+		2,
+		"rotation must change cache identity"
+	);
+	for invalid in ["malformed".to_string(), "a".repeat(65537)] {
+		tokio::fs::write(file.path(), invalid).await.unwrap();
+		assert!(a.workload_exchange_request(&req).await.is_err());
+	}
+	tokio::fs::remove_file(file.path()).await.unwrap();
+	assert!(
+		a.workload_exchange_request(&req).await.is_err(),
+		"missing file must not use incoming bearer or cached token"
+	);
+	assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn workload_identity_cache_separates_provider_accounts() {
+	let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(token_body())).await;
+	let a = base_auth(endpoint(&mock));
+	let client = policy_client();
+	for account in ["workspace-a", "workspace-b", "workspace-a"] {
+		let mut req = exchange_req("same-issuer-token", TOKEN_TYPE_JWT);
+		req.extra_params = vec![("workspace_id".into(), account.into())];
+		fetch_token(&client, &a, req).await.unwrap();
+	}
+	assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn workload_identity_honors_absolute_expiry_and_redacts_rejection() {
+	let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(json!({
+		"access_token": "minted-token", "token_type": "Bearer", "expires_in": 3600,
+		"expires_at": jsonwebtoken::get_current_timestamp() + 60,
+	})))
+	.await;
+	let mut a = base_auth(endpoint(&mock));
+	a.subject_token_file = Some("/identity/token".into());
+	let token = fetch_token_uncached(
+		&policy_client(),
+		&a,
+		&exchange_req("subject", TOKEN_TYPE_JWT),
+	)
+	.await
+	.unwrap();
+	assert!(token.expires_in.unwrap() <= 60);
+	mock.reset().await;
+	Mock::given(method("POST"))
+		.respond_with(ResponseTemplate::new(400).set_body_string("secret-assertion-marker"))
+		.mount(&mock)
+		.await;
+	let mut a = a;
+	a.request_encoding = TokenRequestEncoding::Json;
+	let err = fetch_token_uncached(
+		&policy_client(),
+		&a,
+		&exchange_req("subject", TOKEN_TYPE_JWT),
+	)
+	.await
+	.err()
+	.unwrap();
+	assert!(!err.to_string().contains("secret-assertion-marker"));
+}
+
+#[tokio::test]
+async fn workload_identity_rejects_unknown_or_elapsed_token_lifetime() {
+	for expiry in [
+		json!({}),
+		json!({"expires_in": 0}),
+		json!({"expires_in": 1}),
+		json!({"expires_at": 1}),
+		json!({"expires_in": 3600, "expires_at": "2026-11-29T12:00:00Z"}),
+		json!({"expires_at": (jsonwebtoken::get_current_timestamp() + 3600) * 1000}),
+	] {
+		let mut body = json!({"access_token": "token", "token_type": "Bearer"});
+		body
+			.as_object_mut()
+			.unwrap()
+			.extend(expiry.as_object().unwrap().clone());
+		let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(body)).await;
+		let mut a = base_auth(endpoint(&mock));
+		a.subject_token_file = Some("/identity/token".into());
+		a.request_encoding = TokenRequestEncoding::Json;
+		assert!(
+			fetch_token_uncached(
+				&policy_client(),
+				&a,
+				&exchange_req("subject", TOKEN_TYPE_JWT)
+			)
+			.await
+			.is_err()
+		);
+	}
+}
+
+#[tokio::test]
+async fn exchanges_without_a_token_file_keep_standard_expiry_handling() {
+	// Fields and lifetimes that only matter to deployment identities must not
+	// change exchanges whose subject comes from the request.
+	for (expiry, want) in [
+		(json!({}), None),
+		(json!({"expires_in": 0}), Some(0)),
+		(json!({"expires_in": 1}), Some(1)),
+		(
+			json!({"expires_in": 3600, "expires_at": "2026-11-29T12:00:00Z"}),
+			Some(3600),
+		),
+		(json!({"expires_in": 3600, "expires_at": 1.5}), Some(3600)),
+		(json!({"expires_in": 3600, "expires_at": 1}), Some(3600)),
+		(json!({"expires_at": 1_800_000_000_000_u64}), None),
+	] {
+		let mut body = json!({"access_token": "token", "token_type": "Bearer"});
+		body
+			.as_object_mut()
+			.unwrap()
+			.extend(expiry.as_object().unwrap().clone());
+		let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(body)).await;
+		for encoding in [TokenRequestEncoding::Form, TokenRequestEncoding::Json] {
+			let mut a = base_auth(endpoint(&mock));
+			a.request_encoding = encoding;
+			let token = fetch_token_uncached(
+				&policy_client(),
+				&a,
+				&exchange_req("subject", TOKEN_TYPE_JWT),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("exchange failed for {expiry}"));
+			assert_eq!(token.expires_in, want, "expiry {expiry}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn workload_identity_rejection_is_not_reported_as_a_gateway_fault() {
+	for status in [400, 401, 403] {
+		let mock = mock_token_endpoint(ResponseTemplate::new(status)).await;
+		let mut a = base_auth(endpoint(&mock));
+		a.subject_token_file = Some("/identity/token".into());
+		a.request_encoding = TokenRequestEncoding::Json;
+		let err = fetch_token_uncached(
+			&policy_client(),
+			&a,
+			&exchange_req("subject", TOKEN_TYPE_JWT),
+		)
+		.await
+		.err()
+		.unwrap()
+		.into_proxy_error();
+		assert!(
+			matches!(
+				err,
+				ProxyError::BackendAuthenticationFailed(BackendAuthError::Rejected(_))
+			),
+			"status {status}: {err:?}"
+		);
+		assert_eq!(
+			err.into_response_with_grpc(false).status(),
+			::http::StatusCode::UNAUTHORIZED
+		);
+	}
+	// Provider outages and throttling are not a verdict on the identity.
+	for status in [429, 500, 503] {
+		let mock = mock_token_endpoint(ResponseTemplate::new(status)).await;
+		let mut a = base_auth(endpoint(&mock));
+		a.subject_token_file = Some("/identity/token".into());
+		let err = fetch_token_uncached(
+			&policy_client(),
+			&a,
+			&exchange_req("subject", TOKEN_TYPE_JWT),
+		)
+		.await
+		.err()
+		.unwrap()
+		.into_proxy_error();
+		assert!(
+			!matches!(
+				err,
+				ProxyError::BackendAuthenticationFailed(BackendAuthError::Rejected(_))
+			),
+			"status {status}: {err:?}"
+		);
+	}
+	// A request-sourced subject keeps the existing mapping.
+	let mock = mock_token_endpoint(ResponseTemplate::new(401)).await;
+	let a = base_auth(endpoint(&mock));
+	let err = fetch_token_uncached(
+		&policy_client(),
+		&a,
+		&exchange_req("subject", TOKEN_TYPE_JWT),
+	)
+	.await
+	.err()
+	.unwrap()
+	.into_proxy_error();
+	assert!(matches!(
+		err,
+		ProxyError::BackendAuthenticationFailed(BackendAuthError::Local(_))
+	));
+}
+
+#[test]
+fn json_encoding_rejects_repeated_parameters_at_load() {
+	let target = Arc::new(SimpleBackendReference::Invalid);
+	for (audiences, resources, ok) in [
+		(vec!["a"], vec!["https://r.example"], true),
+		(vec!["a", "b"], vec![], false),
+		(
+			vec![],
+			vec!["https://r.example", "https://s.example"],
+			false,
+		),
+	] {
+		let mut a = base_auth(target.clone());
+		a.request_encoding = TokenRequestEncoding::Json;
+		a.audiences = audiences.into_iter().map(Into::into).collect();
+		a.resources = resources.into_iter().map(Into::into).collect();
+		assert_eq!(a.validate_load().is_ok(), ok);
+		a.request_encoding = TokenRequestEncoding::Form;
+		a.validate_load().unwrap();
+	}
 }

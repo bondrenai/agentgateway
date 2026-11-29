@@ -39,6 +39,7 @@ List them with `git log --reverse --oneline v1.7.0..bondren/v1.7.0 -- crates`.
 |---|---|---|
 | Add buffered Responses to Anthropic Messages conversion | Derived from [pull request 2662](https://github.com/agentgateway/agentgateway/pull/2662), cut down to non-streaming requests. | Upstream ships a Responses to Messages conversion that passes the conformance kit. The likely one is the shared conversion layer in [pull request 4383](https://github.com/agentgateway/agentgateway/pull/4383). |
 | Keep Anthropic error types when translating errors for OpenAI clients | None yet. It fixes the existing Anthropic to OpenAI error translation, so it can be proposed on its own. | Upstream reports the provider's error type and code itself. |
+| Add file-sourced subject tokens and JSON encoding to OAuth token exchange | None yet. Written to be proposed: two opt-in `oauthTokenExchange` fields (`subjectTokenFile`, `requestEncoding`), strict cache refresh and a 401 for a refused deployment identity, all inactive unless the fields are set. Standalone configuration only. See `examples/workload-identity/README.md`. | Upstream can exchange a projected workload identity token at the OpenAI and Anthropic token endpoints. |
 
 What the conversion does not do: streaming (a streaming Responses request to an Anthropic
 provider is refused, as in upstream v1.7.0), custom and namespaced tools, and the hosted tools.

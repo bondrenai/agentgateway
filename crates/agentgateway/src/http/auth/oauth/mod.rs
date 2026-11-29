@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +49,14 @@ pub struct OAuthTokenExchangeAuth {
 	/// Selects which RFC the request follows; defaults to token exchange (RFC 8693).
 	#[serde(default)]
 	grant_type: OAuthGrantType,
+	/// Token endpoint request encoding. JSON supports provider WIF endpoints.
+	#[serde(default)]
+	request_encoding: TokenRequestEncoding,
+	/// Deployment-owned projected JWT file. Reread on each request so rotation
+	/// changes the exchange cache key without requiring a configuration reload.
+	/// Standalone configuration only; never derived from request data.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	subject_token_file: Option<PathBuf>,
 	/// Where the subject token is read from, and its token type. Defaults to the
 	/// Authorization Bearer header with token type access_token.
 	#[serde(default)]
@@ -174,6 +183,30 @@ const RESERVED_FORM_PARAMS: &[&str] = &[
 
 impl OAuthTokenExchangeAuth {
 	pub(crate) fn validate_load(&self) -> Result<(), String> {
+		if let Some(path) = &self.subject_token_file {
+			if !path.is_absolute() {
+				return Err("subjectTokenFile must be an absolute deployment-owned path".into());
+			}
+			if !matches!(
+				&self.subject_token.source,
+				AuthorizationLocation::Header { name, prefix }
+					if *name == ::http::header::AUTHORIZATION && prefix.as_deref() == Some("Bearer ")
+			) {
+				return Err("subjectTokenFile cannot be combined with a custom subjectToken.source".into());
+			}
+			if !matches!(
+				self.subject_token.token_type,
+				OAuthTokenType::Jwt | OAuthTokenType::IdToken
+			) {
+				return Err("subjectTokenFile requires JWT or ID token type".into());
+			}
+		}
+		if self.request_encoding == TokenRequestEncoding::Json
+			&& (self.audiences.len() > 1 || self.resources.len() > 1)
+		{
+			// A JSON object cannot repeat a parameter name the way a form can.
+			return Err("requestEncoding json supports at most one audience and one resource".into());
+		}
 		if !self.path.is_empty() && !self.path.starts_with('/') {
 			return Err(format!("path {:?} must start with /", self.path));
 		}
@@ -306,6 +339,8 @@ impl OAuthTokenExchangeAuth {
 			},
 			path,
 			grant_type,
+			request_encoding: TokenRequestEncoding::default(),
+			subject_token_file: None,
 			subject_token,
 			actor_token,
 			audiences: t.audiences,
@@ -342,9 +377,79 @@ impl OAuthTokenExchangeAuth {
 	}
 
 	fn build_exchange_request(&self, req: &Request) -> Result<ExchangeRequest, ProxyError> {
+		self.build_exchange_request_with_subject(req, None)
+	}
+
+	/// Reads the deployment-owned subject token, when one is configured. Kept apart
+	/// from request handling so no request borrow is held across the file read.
+	async fn read_subject_token_file(&self) -> Result<Option<String>, ProxyError> {
+		let Some(path) = &self.subject_token_file else {
+			return Ok(None);
+		};
+		use tokio::io::AsyncReadExt;
+		let token = tokio::time::timeout(Duration::from_secs(5), async {
+			// Check before open as well: a misconfigured FIFO must not block an
+			// I/O worker waiting for a writer. Symlinks from projected volumes are
+			// allowed, but their targets must be regular files.
+			if !tokio::fs::metadata(path).await?.is_file() {
+				return Err(std::io::Error::other(
+					"identity token is not a regular file",
+				));
+			}
+			let file = tokio::fs::File::open(path).await?;
+			if !file.metadata().await?.is_file() {
+				return Err(std::io::Error::other(
+					"identity token is not a regular file",
+				));
+			}
+			let mut data = Vec::new();
+			file.take(65537).read_to_end(&mut data).await?;
+			if data.len() > 65536 {
+				return Err(std::io::Error::other("identity token is too large"));
+			}
+			let token = String::from_utf8(data).map_err(std::io::Error::other)?;
+			Ok::<_, std::io::Error>(token.trim().to_string())
+		})
+		.await;
+		let token = token
+			.ok()
+			.and_then(Result::ok)
+			.filter(|token| !token.is_empty())
+			.ok_or_else(|| {
+				BackendAuthError::local(anyhow::anyhow!("workload identity token unavailable"))
+			})?;
+		#[derive(serde::Deserialize)]
+		struct Exp {
+			exp: u64,
+		}
+		if !decode_unverified_jwt_claims::<Exp>(&token)
+			.is_some_and(|claims| claims.exp > jsonwebtoken::get_current_timestamp() + 15)
+		{
+			return Err(
+				BackendAuthError::local(anyhow::anyhow!(
+					"workload identity token expired or malformed"
+				))
+				.into(),
+			);
+		}
+		Ok(Some(token))
+	}
+
+	#[cfg(test)]
+	async fn workload_exchange_request(&self, req: &Request) -> Result<ExchangeRequest, ProxyError> {
+		let subject = self.read_subject_token_file().await?;
+		self.build_exchange_request_with_subject(req, subject)
+	}
+
+	fn build_exchange_request_with_subject(
+		&self,
+		req: &Request,
+		subject: Option<String>,
+	) -> Result<ExchangeRequest, ProxyError> {
 		// Extract everything up front so a bad request fails before we touch it.
-		let subject_token =
-			extract_subject_token(&self.subject_token.source, req).ok_or_else(|| {
+		let subject_token = subject
+			.or_else(|| extract_subject_token(&self.subject_token.source, req))
+			.ok_or_else(|| {
 				debug!(source=?self.subject_token.source, "oauth token exchange subject token missing");
 				ProxyError::InvalidRequest
 			})?;
@@ -409,6 +514,14 @@ pub enum OAuthGrantType {
 	TokenExchange,
 	/// RFC 7523; the subject token is sent as the `assertion`.
 	JwtBearer,
+}
+
+#[apply(schema_enum!)]
+#[derive(Default)]
+pub enum TokenRequestEncoding {
+	#[default]
+	Form,
+	Json,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -734,7 +847,9 @@ pub(super) async fn apply_token_exchange(
 ) -> Result<bool, ProxyError> {
 	let client = PolicyClient::new(inputs.clone()).with_parent(req);
 
-	let access_token = fetch_token(&client, auth, auth.build_exchange_request(req)?)
+	let subject = auth.read_subject_token_file().await?;
+	let exchange = auth.build_exchange_request_with_subject(req, subject)?;
+	let access_token = fetch_token(&client, auth, exchange)
 		.await
 		.map_err(FetchError::into_proxy_error)?;
 
@@ -871,7 +986,7 @@ async fn fetch_token(
 	match auth.cache.as_ref() {
 		Some(cache) => {
 			cache
-				.get_or_insert_with(&req, || {
+				.get_or_insert_with(&req, auth.subject_token_file.is_some(), || {
 					trace!("token exchange cache miss");
 					fetch_token_uncached(client, auth, &req)
 				})
