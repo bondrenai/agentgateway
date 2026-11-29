@@ -69,6 +69,36 @@ impl<K: Eq + Hash + Clone, V: Clone> ExpiringCache<K, V> {
 		self.0.insert(key, new_entry(value, ttl));
 	}
 
+	/// Refresh authentication without serving the old credential during refresh
+	/// or after failure. Concurrent callers share the replacement fetch.
+	pub async fn get_or_fetch_strict<F, Fut, E>(&self, key: K, fetch: F) -> Result<V, E>
+	where
+		F: FnOnce() -> Fut,
+		Fut: Future<Output = Result<(V, Option<Duration>), E>>,
+		E: fmt::Display,
+	{
+		let guard = match self
+			.0
+			.entry_async(&key, |_, entry| {
+				if Instant::now() < entry.refresh_at {
+					EntryAction::Retain(entry.value.clone())
+				} else {
+					EntryAction::ReplaceWithGuard
+				}
+			})
+			.await
+		{
+			EntryResult::Retained(value) => return Ok(value),
+			EntryResult::Vacant(guard) | EntryResult::Replaced(guard, _) => guard,
+			EntryResult::Removed(_, _) | EntryResult::Timeout => unreachable!(),
+		};
+		let (value, ttl) = fetch().await?;
+		if let Some(ttl) = ttl {
+			let _ = guard.insert(new_entry(value.clone(), ttl));
+		}
+		Ok(value)
+	}
+
 	/// Returns the cached value, or fetches it. Concurrent misses for the same key share
 	/// one fetch. If a refresh fails, the cached value is served until it expires.
 	/// `fetch` returns the value and how long to cache it, or `None` to not cache it.
@@ -184,5 +214,26 @@ mod tests {
 			.get_or_fetch("k", || async { panic!("unexpected refresh") })
 			.await;
 		assert_eq!(v, Ok::<_, &str>(1));
+	}
+	#[tokio::test]
+	async fn authentication_refresh_failure_invalidates_cached_credential() {
+		let cache = ExpiringCache::new(2);
+		refreshable(&cache, 1);
+		let result = cache
+			.get_or_fetch_strict("k", || async { Err::<(i32, _), _>("identity revoked") })
+			.await;
+		assert_eq!(result, Err("identity revoked"));
+		assert!(matches!(cache.lookup(&"k"), Lookup::Vacant));
+	}
+
+	#[tokio::test]
+	async fn authentication_refresh_without_ttl_removes_old_credential() {
+		let cache = ExpiringCache::new(2);
+		refreshable(&cache, 1);
+		let result = cache
+			.get_or_fetch_strict("k", || async { Ok::<_, &str>((2, None)) })
+			.await;
+		assert_eq!(result, Ok(2));
+		assert!(matches!(cache.lookup(&"k"), Lookup::Vacant));
 	}
 }

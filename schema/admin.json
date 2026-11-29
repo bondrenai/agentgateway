@@ -2539,6 +2539,18 @@
           "$ref": "#/$defs/OAuthGrantType",
           "default": "tokenExchange"
         },
+        "requestEncoding": {
+          "description": "Token endpoint request encoding. JSON supports provider WIF endpoints.",
+          "$ref": "#/$defs/TokenRequestEncoding",
+          "default": "form"
+        },
+        "subjectTokenFile": {
+          "description": "Deployment-owned projected JWT file. Reread on each request so rotation\nchanges the exchange cache key without requiring a configuration reload.\nStandalone configuration only; never derived from request data.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "subjectToken": {
           "description": "Where the subject token is read from, and its token type. Defaults to the\nAuthorization Bearer header with token type access_token.",
           "$ref": "#/$defs/TokenSpec",
@@ -2680,6 +2692,7 @@
       ],
       "required": [
         "grantType",
+        "requestEncoding",
         "subjectToken",
         "authorizationLocation"
       ]
@@ -2696,6 +2709,13 @@
           "type": "string",
           "const": "jwtBearer"
         }
+      ]
+    },
+    "TokenRequestEncoding": {
+      "type": "string",
+      "enum": [
+        "form",
+        "json"
       ]
     },
     "TokenSpec": {

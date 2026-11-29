@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ::http::StatusCode;
 use ::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
@@ -10,7 +10,7 @@ use url::form_urlencoded;
 
 use super::{
 	ChainedExchange, ExchangeRequest, OAuthClientAuth, OAuthClientAuthMethod, OAuthGrantType,
-	OAuthTokenExchangeAuth, OAuthTokenType, sign_client_assertion,
+	OAuthTokenExchangeAuth, OAuthTokenType, TokenRequestEncoding, sign_client_assertion,
 };
 use crate::http::auth::BackendAuthError;
 use crate::http::filters::BackendRequestTimeout;
@@ -73,6 +73,10 @@ impl FetchError {
 	}
 }
 
+/// Upper bound for a plausible `expires_at` in epoch seconds; larger values are
+/// milliseconds or garbage.
+const MAX_EPOCH_SECONDS: u64 = 100_000_000_000;
+
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
 	access_token: SecretString,
@@ -83,12 +87,17 @@ struct TokenResponse {
 	token_type: Option<String>,
 	#[serde(default)]
 	expires_in: Option<u64>,
+	/// Absolute expiry some providers return beside `expires_in`. Kept untyped so
+	/// an unexpected shape cannot fail exchanges that never read it.
+	#[serde(default)]
+	expires_at: Option<serde_json::Value>,
 }
 
 impl TokenResponse {
 	fn into_token(
 		self,
 		expected_issued_token_type: Option<OAuthTokenType>,
+		honor_expires_at: bool,
 	) -> Result<TokenEndpointResponse, FetchError> {
 		if expected_issued_token_type == Some(OAuthTokenType::IdJag) {
 			let issued = self.issued_token_type.as_deref().ok_or_else(|| {
@@ -170,9 +179,33 @@ impl TokenResponse {
 			);
 		}
 
+		let mut expires_in = self.expires_in;
+		if honor_expires_at && let Some(expires_at) = self.expires_at {
+			// Seconds since the epoch only. Anything else (a string, a float, a
+			// millisecond value) is not a usable expiry and fails closed.
+			let expires_at = expires_at
+				.as_u64()
+				.filter(|at| *at < MAX_EPOCH_SECONDS)
+				.ok_or_else(|| {
+					BackendAuthError::credential_provider(anyhow!(
+						"token exchange returned an unusable expires_at"
+					))
+				})?;
+			let now = SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.map_err(BackendAuthError::credential_provider)?
+				.as_secs();
+			let remaining = expires_at
+				.checked_sub(now)
+				.filter(|remaining| *remaining > 0)
+				.ok_or_else(|| {
+					BackendAuthError::credential_provider(anyhow!("token exchange returned an expired token"))
+				})?;
+			expires_in = Some(expires_in.map_or(remaining, |ttl| ttl.min(remaining)));
+		}
 		Ok(TokenEndpointResponse {
 			access_token: self.access_token,
-			expires_in: self.expires_in,
+			expires_in,
 		})
 	}
 }
@@ -182,6 +215,8 @@ pub(super) struct TokenRequestSpec<'a> {
 	policies: &'a [BackendTrafficPolicy],
 	path: &'a str,
 	grant_type: OAuthGrantType,
+	encoding: TokenRequestEncoding,
+	require_expiry: bool,
 	client_auth: Option<&'a OAuthClientAuth>,
 	audiences: &'a [String],
 	scopes: &'a [String],
@@ -197,6 +232,8 @@ impl<'a> From<&'a OAuthTokenExchangeAuth> for TokenRequestSpec<'a> {
 			policies: &auth.target.policies,
 			path: &auth.path,
 			grant_type: auth.grant_type,
+			encoding: auth.request_encoding,
+			require_expiry: auth.subject_token_file.is_some(),
 			client_auth: auth.client_auth.as_ref(),
 			audiences: &auth.audiences,
 			scopes: &auth.scopes,
@@ -214,6 +251,8 @@ impl<'a> From<&'a ChainedExchange> for TokenRequestSpec<'a> {
 			policies: &auth.target.policies,
 			path: &auth.path,
 			grant_type: OAuthGrantType::JwtBearer,
+			encoding: TokenRequestEncoding::Form,
+			require_expiry: false,
 			client_auth: auth.client_auth.as_ref(),
 			audiences: &auth.audiences,
 			scopes: &auth.scopes,
@@ -235,6 +274,7 @@ pub(super) async fn request_token(
 		.extensions_mut()
 		.insert(BackendRequestTimeout(DEFAULT_TOKEN_ENDPOINT_TIMEOUT));
 
+	let started = Instant::now();
 	let resp = client
 		.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
 		.call_reference_with_policies(req, spec.target, spec.policies)
@@ -247,16 +287,49 @@ pub(super) async fn request_token(
 		let body = http::read_body_with_limit(resp.into_body(), limit)
 			.await
 			.unwrap_or_default();
-		let body = format_token_endpoint_error_body(&body, 256);
-		return Err(classify_token_endpoint_error(status, body));
+		// WIF error responses can echo identity assertions. Never place JSON
+		// exchange bodies in logs or errors, even on provider rejection.
+		let body = if spec.require_expiry || spec.encoding == TokenRequestEncoding::Json {
+			"[redacted]".to_string()
+		} else {
+			format_token_endpoint_error_body(&body, 256)
+		};
+		return Err(classify_token_endpoint_error(
+			status,
+			body,
+			spec.require_expiry,
+		));
 	}
 
-	json::from_body_with_limit::<TokenResponse>(resp.into_body(), limit)
+	let mut token = json::from_body_with_limit::<TokenResponse>(resp.into_body(), limit)
 		.await
 		.map_err(|e| {
-			BackendAuthError::credential_provider(anyhow!("token exchange response decode failed: {e}"))
+			if spec.require_expiry || spec.encoding == TokenRequestEncoding::Json {
+				BackendAuthError::credential_provider(anyhow!("token exchange response decode failed"))
+			} else {
+				BackendAuthError::credential_provider(anyhow!("token exchange response decode failed: {e}"))
+			}
 		})?
-		.into_token(spec.expected_issued_token_type.clone())
+		.into_token(spec.expected_issued_token_type.clone(), spec.require_expiry)?;
+	if !spec.require_expiry {
+		// Exchanges that take the subject from the request keep the standard
+		// handling: the cache applies its own default and safety margin.
+		return Ok(token);
+	}
+	// A deployment identity token must carry a usable lifetime. It begins at
+	// issuance, not at receipt, so subtract the exchange duration.
+	let elapsed = started.elapsed().as_secs().saturating_add(1);
+	let remaining = token
+		.expires_in
+		.map(|ttl| ttl.saturating_sub(elapsed))
+		.filter(|ttl| *ttl > 0)
+		.ok_or_else(|| {
+			BackendAuthError::credential_provider(anyhow!(
+				"workload identity exchange returned a token without a usable expiry"
+			))
+		})?;
+	token.expires_in = Some(remaining);
+	Ok(token)
 }
 
 fn classify_token_endpoint_call_error(error: ProxyError) -> FetchError {
@@ -280,8 +353,27 @@ fn classify_token_endpoint_call_error(error: ProxyError) -> FetchError {
 	}
 }
 
-fn classify_token_endpoint_error(status: StatusCode, body: String) -> FetchError {
+fn classify_token_endpoint_error(
+	status: StatusCode,
+	body: String,
+	deployment_identity: bool,
+) -> FetchError {
 	let detailed = anyhow!("token exchange returned status {status}: {body}");
+	// A file-sourced subject is the gateway's own identity and its request shape
+	// is fixed by configuration, so a rejection means the provider no longer
+	// trusts that identity. Report it as such instead of as a gateway fault or a
+	// malformed client request.
+	if deployment_identity
+		&& matches!(
+			status,
+			StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+		) {
+		debug!(%status, "token endpoint rejected the deployment identity");
+		return BackendAuthError::rejected(anyhow!(
+			"token exchange rejected the deployment identity with status {status}"
+		))
+		.into();
+	}
 	// 401/403 usually mean gateway client auth or token-endpoint policy failed.
 	if status.is_client_error() && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
 	{
@@ -309,10 +401,36 @@ fn build_token_request(
 ) -> Result<::http::Request<Body>, FetchError> {
 	let form = build_token_request_form(spec, req)?;
 
+	let (content_type, body) = match spec.encoding {
+		TokenRequestEncoding::Form => ("application/x-www-form-urlencoded", form.body.clone()),
+		TokenRequestEncoding::Json => {
+			let mut fields = serde_json::Map::new();
+			for (key, value) in form_urlencoded::parse(form.body.as_bytes()) {
+				if fields
+					.insert(
+						key.into_owned(),
+						serde_json::Value::String(value.into_owned()),
+					)
+					.is_some()
+				{
+					return Err(
+						BackendAuthError::local(anyhow!(
+							"JSON token requests cannot contain repeated parameters"
+						))
+						.into(),
+					);
+				}
+			}
+			(
+				"application/json",
+				serde_json::Value::Object(fields).to_string(),
+			)
+		},
+	};
 	let builder = ::http::Request::builder()
 		.method(::http::Method::POST)
 		.uri(if spec.path.is_empty() { "/" } else { spec.path })
-		.header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+		.header(CONTENT_TYPE, content_type)
 		.header(ACCEPT, "application/json");
 
 	Ok(
@@ -322,7 +440,7 @@ fn build_token_request(
 			.fold(builder, |builder, basic| {
 				builder.header(AUTHORIZATION, format!("Basic {basic}"))
 			})
-			.body(Body::from(form.body.into_bytes()))
+			.body(Body::from(body.into_bytes()))
 			.map_err(BackendAuthError::local)?,
 	)
 }

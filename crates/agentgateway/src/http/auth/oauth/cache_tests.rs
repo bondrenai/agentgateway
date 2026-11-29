@@ -194,7 +194,7 @@ async fn fetch_cached(
 	let calls = Arc::clone(calls);
 
 	cache
-		.get_or_insert_with(req, move || {
+		.get_or_insert_with(req, false, move || {
 			calls.fetch_add(1, Ordering::Relaxed);
 			std::future::ready(Ok::<_, Infallible>(TokenEndpointResponse {
 				access_token: access_token.into(),
