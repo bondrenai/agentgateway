@@ -1524,6 +1524,67 @@ def keyless_provider_faults_are_not_refusals(lab):
 
 
 @stub_check
+def keyless_token_endpoint_echo_is_not_recorded(lab):
+    """A token endpoint that answers 200 with the identity token where a token type or a number
+    belongs is a provider fault. Its error names the field, never the value: the error is stored
+    in request_logs, and the value could be the token or a credential."""
+    for provider, config in KEYLESS.items():
+        for field, error in (("token_type", "token exchange returned an unsupported token_type"),
+                             ("expires_in", "token exchange response decode failed")):
+            token = identity_token(WORKSPACE_A, provider)
+            body = {"access_token": "stub-credential-" + uuid.uuid4().hex, "token_type": "Bearer", "expires_in": 600}
+            body[field] = token
+            SECRETS.append(body["access_token"])
+            lab.stub.force(200, body, path=config["endpoint"])
+            reply = keyless_call(lab, provider, token)
+            same([r["path"] for r in keyless_requests(lab)], [config["endpoint"]], "requests that reached the provider")
+            same([reply.status, reply.raw.decode()], [502, REFUSED], "reply when the token endpoint echoes into %s" % field)
+            row = lab.row(reply)
+            same([row["http_status"], row["error"]], [502, REFUSED + ": " + error],
+                 "request_logs row when the token endpoint echoes into %s" % field)
+            # The signature is unique to the token; the whole token is longer than some columns allow.
+            signature = token.rsplit(".", 1)[-1]
+            same(lab.sql("SELECT count(*) FROM request_logs t WHERE strpos(to_jsonb(t)::text, '%s') > 0" % signature),
+                 "0", "request_logs rows containing the echoed token")
+            expect(signature not in lab.output(), "the echoed token appears in gateway output")
+
+
+@stub_check
+def keyless_request_identity_must_come_from_a_header(lab):
+    """A token taken from the request is removed before the model call, and only a header can
+    be removed: an expression source would forward the token to the model API. A token file set
+    beside it would silently take the token's place. The gateway refuses both at load."""
+    base = "\n".join(line for line in KEYLESS_ENTRY.splitlines() if "matches" not in line and "headers" not in line
+                     and "requestTransformation" not in line)
+    expression = REQUEST_IDENTITY.replace(
+        "header: {{ name: %s }}" % IDENTITY_HEADER, "expression: 'request.headers[\"%s\"]'" % IDENTITY_HEADER)
+    with_file = "          deploymentIdentity: true\n" + FILE_IDENTITY
+    cases = (("accepted", REQUEST_IDENTITY, None),
+             ("expression", expression, "deploymentIdentity requires a header subjectToken.source"),
+             ("file", with_file, "deploymentIdentity cannot be combined with subjectTokenFile"))
+    config = KEYLESS["anthropic"]
+    for name, subject, refusal in cases:
+        entry = base.format(model=config["model"], provider="anthropic", stub="http://127.0.0.1:9", base=config["base"],
+                            caching="", headers="", host="127.0.0.1:9", path=config["endpoint"], grant=config["grant"],
+                            subject=subject.format(provider="anthropic"), params="            organization_id: '\"org\"'")
+        path = "validate-%s.yaml" % name
+        with open(os.path.join(lab.tmp.name, path), "w") as f:
+            f.write("llm:\n  port: 4000\n  models:\n" + entry + "\n")
+        os.chmod(os.path.join(lab.tmp.name, path), 0o644)
+        run = ["docker", "run", "--rm", "-v", lab.tmp.name + ":/cfg:ro"]
+        if lab.platform:
+            run += ["--platform", lab.platform]
+        result = subprocess.run(run + [lab.image, "-f", "/cfg/" + path, "--validate-only"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if refusal is None:
+            same([result.returncode, "Configuration is valid!" in result.stdout], [0, True],
+                 "validation of a header source: %s" % scrub(result.stdout)[-400:])
+        else:
+            expect(result.returncode != 0 and refusal in result.stdout,
+                   "a %s subject with deploymentIdentity was not refused: %s" % (name, scrub(result.stdout)[-400:]))
+
+
+@stub_check
 def keyless_request_without_a_usable_token_is_a_bad_request(lab):
     """A keyless route serves nothing without a token the workspace's caller attached: not from
     the caller secret alone, and not from a credential it holds for an earlier token. The 400
@@ -1532,9 +1593,13 @@ def keyless_request_without_a_usable_token_is_a_bad_request(lab):
         token = identity_token(WORKSPACE_A, provider)
         keyless_call(lab, provider, token).parsed()
         keyless_upstream(lab, provider, token, exchanged=True)
+        # The gateway does not check the signature, the provider does, but a token whose signature
+        # segment is empty or not base64url is not a JWT.
+        unsigned = identity_token(WORKSPACE_A, provider).rsplit(".", 1)[0]
         unusable = (
             ("no header", None), ("an empty header", ""), ("not a JWT", "identity-" + uuid.uuid4().hex),
             ("an expired token", identity_token(WORKSPACE_A, provider, lifetime=-60)),
+            ("an empty signature", unsigned + "."), ("a signature outside base64url", unsigned + ".c2ln+/=="),
         )
         for case, value in unusable:
             reply = keyless_call(lab, provider, value)

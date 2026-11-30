@@ -74,8 +74,15 @@ asserts:
   credentials of accepted tokens alone;
 - that a token endpoint that fails, throttles, answers without an expiry or cannot be reached is
   a 502;
-- that a request with no token, an empty one, one that is not a JWT or an expired one is a 400
-  and reaches no provider, even while the route holds a credential for an earlier token;
+- that a request with no token, an empty one, one that is not a JWT (including one whose
+  signature segment is empty or not base64url) or an expired one is a 400 and reaches no
+  provider, even while the route holds a credential for an earlier token;
+- that a token endpoint answering 200 with the identity token as its `token_type` or its
+  `expires_in` is a 502 whose stored error names the field, and that the token is not in
+  `request_logs` or the gateway's output;
+- that the image refuses, at load (`--validate-only`), `deploymentIdentity` with a subject read
+  by a CEL expression, which cannot be removed before the model call, or together with
+  `subjectTokenFile`, and accepts it with a header;
 - that a credential's own short lifetime is honoured, and that a configuration reload costs
   one more exchange of the same token and nothing else;
 - that no identity token or credential issued for one is written to the log store or the
