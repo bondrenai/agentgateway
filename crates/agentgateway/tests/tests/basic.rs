@@ -562,6 +562,147 @@ async fn debug_trace_redacts_sensitive_request_headers() {
 	}
 }
 
+/// A JWT that expires in ten minutes. Its signature is never checked by the gateway.
+fn unexpired_jwt(subject: &str) -> String {
+	use base64::Engine;
+	let encode = |v: Value| base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(v.to_string());
+	let exp = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs()
+		+ 600;
+	format!(
+		"{}.{}.c2lnbmF0dXJl",
+		encode(json!({"alg": "RS256", "typ": "JWT"})),
+		encode(json!({"sub": subject, "exp": exp}))
+	)
+}
+
+/// Collects the events of a debug trace as text, with every captured body decoded, so a
+/// search finds a value whether it reached the trace in a snapshot or in a body.
+async fn collect_trace_text(trace_rx: &mut agentgateway::proxy::dtrace::TraceReceiver) -> String {
+	use base64::Engine;
+	let mut events = Vec::new();
+	while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), trace_rx.recv()).await
+	{
+		events.push(serde_json::to_value(msg).unwrap())
+	}
+	// Bodies are base64 in body snapshots and in request and response snapshots.
+	fn decode_bodies(value: &Value, text: &mut String) {
+		match value {
+			Value::Object(fields) => {
+				for (name, field) in fields {
+					if let ("body" | "bodyPrefix", Value::String(body)) = (name.as_str(), field) {
+						let body = base64::prelude::BASE64_STANDARD.decode(body).unwrap();
+						text.push_str(&String::from_utf8_lossy(&body));
+					} else {
+						decode_bodies(field, text);
+					}
+				}
+			},
+			Value::Array(items) => items.iter().for_each(|item| decode_bodies(item, text)),
+			_ => {},
+		}
+	}
+	let mut text = serde_json::to_string(&events).unwrap();
+	for event in &events {
+		decode_bodies(event, &mut text);
+	}
+	text
+}
+
+#[rstest::rstest]
+#[case::deployment_identity_from_a_header(json!({
+	"grantType": "jwtBearer",
+	"requestEncoding": "json",
+	"deploymentIdentity": true,
+	"subjectToken": {
+		"source": {"header": {"name": "x-identity-token"}},
+		"tokenType": "urn:ietf:params:oauth:token-type:jwt",
+	},
+}), "x-identity-token")]
+#[case::caller_credential_with_client_secret(json!({
+	"audiences": ["https://upstream.example"],
+	"clientAuth": {"clientId": "gateway-client", "clientSecret": "client-secret-value"},
+}), "authorization")]
+#[tokio::test]
+async fn debug_trace_omits_token_exchange_payloads(
+	#[case] exchange: Value,
+	#[case] subject_header: &str,
+) {
+	// One path per case: a trace watcher takes the first request that matches it.
+	let path = format!("/debug-trace-omits-token-exchange-payloads/{subject_header}");
+	const CREDENTIAL: &str = "minted-credential-value";
+	let subject = unexpired_jwt("workspace-alpha");
+	let token_endpoint = MockServer::start().await;
+	Mock::given(wiremock::matchers::method("POST"))
+		.and(wiremock::matchers::path("/token"))
+		.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+			"access_token": CREDENTIAL,
+			"token_type": "Bearer",
+			"expires_in": 300,
+		})))
+		.mount(&token_endpoint)
+		.await;
+	// The model backend does not echo the request, so the credential it is sent cannot come
+	// back in the response body.
+	let backend = body_mock(b"{}").await;
+	let mut exchange = exchange;
+	exchange["host"] = json!(token_endpoint.address().to_string());
+	exchange["path"] = json!("/token");
+	let mut bind = setup_proxy_test(r#"{"config": {"sensitiveHeaders": ["x-identity-token"]}}"#)
+		.unwrap()
+		.with_backend(*backend.address())
+		.with_bind(simple_bind())
+		.with_route(basic_route(*backend.address()));
+	bind
+		.attached_backend_policy(
+			backend.address(),
+			json!({"backendAuth": {"oauthTokenExchange": exchange}}),
+		)
+		.await;
+	let io = bind.serve_http(BIND_KEY);
+
+	let mut trace_rx = agentgateway::proxy::dtrace::track_expression(Some(
+		agentgateway::cel::Expression::new_strict(format!("request.path == '{path}'")).unwrap(),
+	));
+	let subject_value = if subject_header == "authorization" {
+		format!("Bearer {subject}")
+	} else {
+		subject.clone()
+	};
+	let res = send_request_headers(
+		io,
+		Method::POST,
+		&format!("http://lo{path}"),
+		&[(subject_header, subject_value.as_str())],
+	)
+	.await;
+	assert_eq!(res.status(), 200);
+	read_body_raw(res.into_body()).await;
+
+	// The exchange took place and the model was called with what it issued.
+	let exchanges = token_endpoint.received_requests().await.unwrap();
+	assert_eq!(exchanges.len(), 1);
+	assert!(String::from_utf8_lossy(&exchanges[0].body).contains(&subject));
+	let upstream = backend.received_requests().await.unwrap();
+	assert_eq!(
+		upstream[0].headers.get("authorization").unwrap(),
+		format!("Bearer {CREDENTIAL}").as_str()
+	);
+
+	let text = collect_trace_text(&mut trace_rx).await;
+	assert!(text.contains("requestSnapshot"), "{text}");
+	for secret in [subject.as_str(), CREDENTIAL, "client-secret-value"] {
+		assert!(
+			!text.contains(secret),
+			"{secret} reached the debug trace: {text}"
+		);
+	}
+	// The trace still says that an exchange happened and how it ended.
+	assert!(text.contains("token endpoint answered 200 OK"), "{text}");
+}
+
 #[tokio::test]
 async fn debug_trace_expression_watchers_match_first_request() {
 	let (_mock, _bind, io) = basic_setup().await;

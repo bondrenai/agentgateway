@@ -80,6 +80,16 @@ async fn with_trace_future<F: Future>(debug_tracer: Option<DebugTracer>, future:
 	}
 }
 
+/// Run a future outside the active debug trace. For outbound calls whose request and response
+/// are credentials (an OAuth token exchange), which a trace would otherwise capture verbatim.
+pub async fn untraced<F: Future>(future: F) -> F::Output {
+	if is_active() {
+		ACTIVE.scope(None, future).await
+	} else {
+		future.await
+	}
+}
+
 /// Spawn a task that inherits the caller's active debug trace.
 /// Use this instead of `tokio::spawn` for request-scoped work that emits dtrace events.
 pub fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
