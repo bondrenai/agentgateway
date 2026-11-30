@@ -62,7 +62,9 @@ pub struct OAuthTokenExchangeAuth {
 	/// not as the caller's own credential. Use it when a trusted caller attaches
 	/// the token. The token must be a JWT that has not expired, a token endpoint
 	/// that refuses it is reported as a refused backend credential (401), and the
-	/// issued token must carry a usable expiry. Standalone configuration only.
+	/// issued token must carry a usable expiry. The source must be a header,
+	/// which is removed before the request goes upstream, and `subjectTokenFile`
+	/// cannot be set with it. Standalone configuration only.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	deployment_identity: bool,
 	/// Where the subject token is read from, and its token type. Defaults to the
@@ -209,12 +211,24 @@ impl OAuthTokenExchangeAuth {
 				return Err("subjectTokenFile requires JWT or ID token type".into());
 			}
 		}
-		if self.deployment_identity
-			&& !matches!(
+		if self.deployment_identity {
+			if !matches!(
 				self.subject_token.token_type,
 				OAuthTokenType::Jwt | OAuthTokenType::IdToken
 			) {
-			return Err("deploymentIdentity requires JWT or ID token type".into());
+				return Err("deploymentIdentity requires JWT or ID token type".into());
+			}
+			// The identity is read from the request and must be removed before the request goes
+			// upstream. An expression cannot be removed; a header is the one source needed.
+			if !matches!(
+				self.subject_token.source,
+				AuthorizationLocation::Header { .. }
+			) {
+				return Err("deploymentIdentity requires a header subjectToken.source".into());
+			}
+			if self.subject_token_file.is_some() {
+				return Err("deploymentIdentity cannot be combined with subjectTokenFile".into());
+			}
 		}
 		if self.request_encoding == TokenRequestEncoding::Json
 			&& (self.audiences.len() > 1 || self.resources.len() > 1)

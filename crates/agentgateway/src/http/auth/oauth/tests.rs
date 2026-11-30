@@ -3121,6 +3121,62 @@ fn deployment_identity_local_config() {
 	assert_load_err(opaque, "deploymentIdentity requires JWT or ID token type");
 }
 
+#[test]
+fn deployment_identity_requires_a_header_source_and_no_token_file() {
+	let target = Arc::new(SimpleBackendReference::Invalid);
+	// A header, custom or the default Authorization, can be removed before forwarding.
+	request_identity_auth(target.clone())
+		.validate_load()
+		.unwrap();
+	let mut default_source = request_identity_auth(target.clone());
+	default_source.subject_token.source = AuthorizationLocation::default();
+	default_source.validate_load().unwrap();
+
+	// An expression cannot be removed, so the identity would be forwarded upstream.
+	// Query parameters and cookies could be removed, but nothing needs them.
+	for source in [
+		AuthorizationLocation::Expression(Arc::new(
+			cel::Expression::new_strict(r#"request.headers["x-identity-token"]"#).unwrap(),
+		)),
+		AuthorizationLocation::QueryParameter {
+			name: "identity".into(),
+		},
+		AuthorizationLocation::Cookie {
+			name: "identity".into(),
+		},
+	] {
+		let mut a = request_identity_auth(target.clone());
+		a.subject_token.source = source;
+		assert_load_err(
+			a,
+			"deploymentIdentity requires a header subjectToken.source",
+		);
+	}
+
+	// A token file would silently take the place of the request's token.
+	let mut with_file = request_identity_auth(target);
+	with_file.subject_token.source = AuthorizationLocation::default();
+	with_file.subject_token_file = Some("/identity/token".into());
+	assert_load_err(
+		with_file,
+		"deploymentIdentity cannot be combined with subjectTokenFile",
+	);
+
+	// The same rules hold for configuration as it is written.
+	let err = serde_json::from_value::<OAuthTokenExchangeAuth>(json!({
+		"host": "localhost:8089",
+		"deploymentIdentity": true,
+		"subjectToken": {
+			"source": {"expression": r#"request.headers["x-identity-token"]"#},
+			"tokenType": TOKEN_TYPE_JWT,
+		},
+	}))
+	.unwrap()
+	.validate_load()
+	.unwrap_err();
+	assert!(err.contains("header subjectToken.source"), "{err}");
+}
+
 #[tokio::test]
 async fn deployment_identity_cache_is_keyed_on_the_exact_subject_token() {
 	let mock = identity_token_endpoint().await;
