@@ -676,7 +676,7 @@ async fn id_jag_intermediate_rejects_bearer_token_type() {
 	assert!(
 		err
 			.to_string()
-			.contains("unsupported token_type for id-jag: Bearer"),
+			.contains("unsupported token_type for id-jag"),
 		"got: {err}"
 	);
 	assert!(resource_as.received_requests().await.unwrap().is_empty());
@@ -2419,7 +2419,10 @@ async fn rejects_na_token_type_as_non_bearer() {
 	)
 	.await
 	.unwrap_err();
-	assert!(err.to_string().contains("unsupported token_type: N_A"));
+	// The value the endpoint sent is not repeated: it could be a credential.
+	let err = err.to_string();
+	assert!(err.contains("unsupported token_type"), "{err}");
+	assert!(!err.contains("N_A"), "{err}");
 }
 
 #[test]
