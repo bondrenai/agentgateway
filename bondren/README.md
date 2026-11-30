@@ -42,6 +42,9 @@ List them with `git log --reverse --oneline v1.7.0..bondren/v1.7.0 -- crates`.
 | Add file-sourced subject tokens and JSON encoding to OAuth token exchange | None yet. Written to be proposed: two opt-in `oauthTokenExchange` fields (`subjectTokenFile`, `requestEncoding`), strict cache refresh and a 401 for a refused deployment identity, all inactive unless the fields are set. Standalone configuration only. See `examples/workload-identity/README.md`. | Upstream can exchange a projected workload identity token at the OpenAI and Anthropic token endpoints. |
 | Upstream's Bedrock integration after v1.7.0: thirteen commits cherry-picked unchanged with `-x`, upstream pull requests 4115, 4211, 4199, 4297, 4298, 4299, 4310, 4432, 4449, 4459, 4300, 4420 and 4555. List them with `git log --oneline --grep='cherry picked from' v1.7.0..bondren/v1.7.0`. | All merged upstream. | The next upstream release, which contains them. Do not pick them again on that rebase. |
 | Keep the Responses to Anthropic conversion building on upstream's thinking display field | None. It adapts the conversion patch above to the picked commits. | Dropped with the conversion patch. |
+| Drop reasoning without a signature when replaying Responses to Bedrock | None yet. Written to be proposed: it does for Responses what upstream pull request 4115 did for Messages. | Upstream no longer replays unsigned reasoning from a Responses request to Converse. |
+| Keep the Bedrock thinking budget below max_tokens | None yet. Written to be proposed: the Bedrock conversions get the cap the Anthropic conversions already apply. It fixes Completions and Responses requests alike, because they share the helper. | Upstream caps `thinking.budget_tokens` below `max_tokens` when it derives a budget for Bedrock. |
+| Leave Bedrock budget thinking off when the tool choice forces tool use | None yet. Written to be proposed. It depends on the budget patch above only for the lines it touches. | Upstream no longer sends a thinking budget together with a tool choice of a named tool or `any` on Bedrock. |
 | Report a role STS refuses to assume as a refused backend credential | None yet. Written to be proposed: one classification in `auth.aws.assumeRole`, no new configuration. It reuses the `Rejected` error and its 401 from the token exchange patch above, so upstream needs that variant first or with it. | Upstream answers a refused `AssumeRole` with a status a caller can tell from an outage, and the Bedrock conformance checks pass. |
 
 The Bedrock picks change one default: on Bedrock's Runtime endpoint the gateway now calls the
@@ -57,6 +60,15 @@ external ID that no longer admits the gateway, an ARN STS does not accept) the g
 the gateway's own credentials. One deployment fault cannot be told apart: if the gateway's own
 role is not allowed to call `sts:AssumeRole`, STS answers the same `AccessDenied` and every such
 route returns 401. A refusal is not remembered: each request asks STS again.
+
+Three patches fix requests that Claude on Bedrock answered with a 400 when the product's shapes
+were first sent to it. A Responses reasoning item without a signature is no longer replayed. For
+a model that thinks on a token budget, the budget derived from a reasoning effort stays below
+`max_tokens`, and is left out when none of at least 1,024 tokens fits or when the request forces
+a tool. Adaptive thinking is sent as before. The Responses to Anthropic conversion already drops
+unsigned reasoning and caps the budget. It does not look at the tool choice: when the output
+limit leaves room for a budget it still sends one next to a forced tool, which Anthropic
+documents as an error for models that think on a budget.
 
 What the conversion does not do: streaming (a streaming Responses request to an Anthropic
 provider is refused, as in upstream v1.7.0), custom and namespaced tools, and the hosted tools.
@@ -83,6 +95,9 @@ in `crates/agentgateway/src/llm/mod.rs`, the error translation and a module decl
 `crates/llm/src/conversion/bedrock.rs`, and the golden-test tables. The refused role patch is in
 `crates/agentgateway/src/http/auth/aws.rs`, with a comment in `http/auth/mod.rs`, and makes
 `aws-sdk-sts` a direct dependency (`Cargo.toml`, `crates/agentgateway/Cargo.toml`, `Cargo.lock`).
+The three Bedrock thinking patches are in `crates/llm/src/conversion/bedrock.rs` and its tests,
+with one visibility change in `conversion/messages.rs` and one regenerated snapshot,
+`tests/requests/responses/input-list.bedrock.snap`.
 
 ### Check
 
