@@ -64,24 +64,7 @@ info:
         "content": [
           {
             "text": "How are you?"
-          }
-        ]
-      },
-      {
-        "role": "assistant",
-        "content": [
-          {
-            "reasoningContent": {
-              "reasoningText": {
-                "text": "Let me think through this."
-              }
-            }
-          }
-        ]
-      },
-      {
-        "role": "user",
-        "content": [
+          },
           {
             "text": "Continue."
           }

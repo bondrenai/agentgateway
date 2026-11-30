@@ -1243,6 +1243,65 @@ fn test_responses_vendor_extension_thinking_budget_forces_enabled_thinking() {
 }
 
 #[test]
+fn test_responses_replay_drops_reasoning_without_signature() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+
+	// Signed reasoning travels in encrypted_content. Reasoning text without it, and reasoning
+	// another provider encrypted, carry no signature Bedrock accepts.
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+		"input": [
+			{"role": "user", "content": "Weather?"},
+			{
+				"type": "reasoning",
+				"id": "rs_unsigned",
+				"summary": [],
+				"content": [{"type": "reasoning_text", "text": "No signature."}]
+			},
+			{
+				"type": "reasoning",
+				"id": "rs_other_provider",
+				"summary": [],
+				"encrypted_content": "gAAAAABopaque-reasoning-from-another-provider"
+			},
+			{
+				"type": "reasoning",
+				"id": "rs_signed",
+				"summary": [],
+				"content": [{"type": "reasoning_text", "text": "Let me check."}],
+				"encrypted_content": "[{\"type\":\"thinking\",\"thinking\":\"Let me check.\",\"signature\":\"SIG-xyz==\"}]"
+			},
+			{"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+			{"type": "function_call_output", "call_id": "call_1", "output": "sunny"}
+		],
+		"tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
+	}))
+	.expect("valid responses request");
+
+	let translated = super::from_responses::translate(&req, &provider, None, None, None)
+		.unwrap()
+		.body;
+	let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+
+	assert_eq!(
+		translated["messages"][1],
+		json!({
+			"role": "assistant",
+			"content": [
+				{"reasoningContent": {"reasoningText": {"text": "Let me check.", "signature": "SIG-xyz=="}}},
+				{"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {}}}
+			]
+		})
+	);
+}
+
+#[test]
 fn test_embeddings_translation_titan() {
 	let req = types::embeddings::Request {
 		model: Some("amazon.titan-embed-text-v2:0".to_string()),
