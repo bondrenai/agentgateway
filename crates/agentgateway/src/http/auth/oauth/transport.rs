@@ -16,7 +16,7 @@ use crate::http::auth::BackendAuthError;
 use crate::http::filters::BackendRequestTimeout;
 use crate::http::oauth::{
 	CLIENT_ASSERTION_TYPE_JWT_BEARER, GRANT_TYPE_JWT_BEARER, GRANT_TYPE_TOKEN_EXCHANGE,
-	encode_client_secret_basic, format_token_endpoint_error_body,
+	encode_client_secret_basic,
 };
 use crate::http::{self, Body};
 use crate::json;
@@ -107,14 +107,13 @@ impl TokenResponse {
 			})?;
 			let issued = OAuthTokenType::from_urn(issued).ok_or_else(|| {
 				BackendAuthError::credential_provider(anyhow!(
-					"token exchange returned unusable issued_token_type: {issued}"
+					"token exchange returned an unusable issued_token_type"
 				))
 			})?;
 			if issued != OAuthTokenType::IdJag {
 				return Err(
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned issued_token_type {}, expected {}",
-						issued.as_str(),
+						"token exchange returned an issued_token_type other than the expected {}",
 						OAuthTokenType::IdJag.as_str()
 					))
 					.into(),
@@ -125,7 +124,7 @@ impl TokenResponse {
 			{
 				return Err(
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned unsupported token_type for id-jag: {token_type}",
+						"token exchange returned an unsupported token_type for id-jag",
 					))
 					.into(),
 				);
@@ -143,7 +142,7 @@ impl TokenResponse {
 			if !token_type.eq_ignore_ascii_case("Bearer") {
 				return Err(
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned unsupported token_type: {token_type}",
+						"token exchange returned an unsupported token_type",
 					))
 					.into(),
 				);
@@ -153,15 +152,14 @@ impl TokenResponse {
 			{
 				let issued = OAuthTokenType::from_urn(issued).ok_or_else(|| {
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned unusable issued_token_type: {issued}"
+						"token exchange returned an unusable issued_token_type"
 					))
 				})?;
 				// Requested token types must match the response
 				if issued != expected {
 					return Err(
 						BackendAuthError::credential_provider(anyhow!(
-							"token exchange returned issued_token_type {}, expected {}",
-							issued.as_str(),
+							"token exchange returned an issued_token_type other than the expected {}",
 							expected.as_str()
 						))
 						.into(),
@@ -304,32 +302,18 @@ pub(super) async fn request_token(
 
 	let status = resp.status();
 	let limit = http::response_buffer_limit(&resp);
+	// A token endpoint's response can echo the subject token or carry a credential, in its
+	// error body or in any field. No part of it is placed in a log line or an error, whose
+	// text can be stored with the request.
 	if !status.is_success() {
-		let body = http::read_body_with_limit(resp.into_body(), limit)
-			.await
-			.unwrap_or_default();
-		// WIF error responses can echo identity assertions. Never place JSON
-		// exchange bodies in logs or errors, even on provider rejection.
-		let body = if spec.require_expiry || spec.encoding == TokenRequestEncoding::Json {
-			"[redacted]".to_string()
-		} else {
-			format_token_endpoint_error_body(&body, 256)
-		};
-		return Err(classify_token_endpoint_error(
-			status,
-			body,
-			spec.require_expiry,
-		));
+		return Err(classify_token_endpoint_error(status, spec.require_expiry));
 	}
 
 	let mut token = json::from_body_with_limit::<TokenResponse>(resp.into_body(), limit)
 		.await
-		.map_err(|e| {
-			if spec.require_expiry || spec.encoding == TokenRequestEncoding::Json {
-				BackendAuthError::credential_provider(anyhow!("token exchange response decode failed"))
-			} else {
-				BackendAuthError::credential_provider(anyhow!("token exchange response decode failed: {e}"))
-			}
+		.map_err(|_| {
+			// A decode error quotes the value it could not decode.
+			BackendAuthError::credential_provider(anyhow!("token exchange response decode failed"))
 		})?
 		.into_token(spec.expected_issued_token_type.clone(), spec.require_expiry)?;
 	if !spec.require_expiry {
@@ -374,12 +358,8 @@ fn classify_token_endpoint_call_error(error: ProxyError) -> FetchError {
 	}
 }
 
-fn classify_token_endpoint_error(
-	status: StatusCode,
-	body: String,
-	deployment_identity: bool,
-) -> FetchError {
-	let detailed = anyhow!("token exchange returned status {status}: {body}");
+fn classify_token_endpoint_error(status: StatusCode, deployment_identity: bool) -> FetchError {
+	let detailed = anyhow!("token exchange returned status {status}");
 	// A deployment identity is presented on the deployment's behalf and its
 	// request shape is fixed by configuration, so a rejection means the provider
 	// does not trust that identity. Report it as such instead of as a gateway
