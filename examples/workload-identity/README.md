@@ -69,12 +69,15 @@ credential and returns the error. Responses without a usable expiry fail closed:
 `expires_in` must be present and positive after exchange latency is deducted,
 and an `expires_at` must be whole epoch seconds, which then caps the lifetime.
 These expiry rules apply only to file-sourced subjects; exchanges that take the
-subject from the request are unchanged and ignore `expires_at`. No part of a
-token endpoint's response, from any exchange, is placed in a log line or an
+subject from the request are unchanged and ignore `expires_at`. For a deployment
+identity (file-sourced or `deploymentIdentity`) and for any JSON-encoded
+exchange, no part of a token endpoint's response is placed in a log line or an
 error: an error names the field that was missing, unsupported or could not be
 decoded, and a failure status is reported without the body. A token endpoint
 can echo the subject token, and an error's text is stored with the request in
-a request log.
+a request log. A form-encoded exchange of the caller's own credential keeps the
+token endpoint's error text, as before; no exchange's error repeats a
+`token_type` or `issued_token_type` value.
 
 When the token endpoint refuses a file-sourced subject with 400, 401 or 403, the
 gateway answers the caller with 401: the provider no longer trusts the

@@ -716,12 +716,28 @@ async fn debug_trace_omits_token_exchange_payloads(
 }), "x-identity-token", 200, |echo: &str| json!({
 	"access_token": "issued", "token_type": echo, "expires_in": 300,
 }), "unsupported token_type")]
-// A caller's credential whose token endpoint echoes it where a number belongs.
-#[case::echo_in_expires_in(json!({"audiences": ["https://upstream.example"]}), "authorization", 200,
+// The same identity, echoed where a number belongs: the decode error would quote it.
+#[case::echo_in_expires_in(json!({
+	"grantType": "jwtBearer",
+	"requestEncoding": "json",
+	"deploymentIdentity": true,
+	"subjectToken": {
+		"source": {"header": {"name": "x-identity-token"}},
+		"tokenType": "urn:ietf:params:oauth:token-type:jwt",
+	},
+}), "x-identity-token", 200,
 	|echo: &str| json!({"access_token": "issued", "token_type": "Bearer", "expires_in": echo}),
 	"decode failed")]
-// A caller's credential whose token endpoint echoes it in an error.
-#[case::echo_in_error_body(json!({"audiences": ["https://upstream.example"]}), "authorization", 500,
+// The same identity, echoed in a provider fault.
+#[case::echo_in_error_body(json!({
+	"grantType": "jwtBearer",
+	"requestEncoding": "json",
+	"deploymentIdentity": true,
+	"subjectToken": {
+		"source": {"header": {"name": "x-identity-token"}},
+		"tokenType": "urn:ietf:params:oauth:token-type:jwt",
+	},
+}), "x-identity-token", 500,
 	|echo: &str| json!({"error": "server_error", "error_description": format!("cannot use {echo}")}),
 	"returned status 500")]
 #[tokio::test]
