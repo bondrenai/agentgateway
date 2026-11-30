@@ -16,8 +16,10 @@ accepts two standalone configuration fields:
   `subjectToken.source` says, and still treat it as an identity the deployment
   presents rather than as the caller's own credential. It is for a trusted
   caller that attaches a short-lived identity token to each request, for
-  example a control plane that signs one per tenant. See "A deployment identity
-  from the request" below.
+  example a control plane that signs one per tenant. `subjectToken.source`
+  must be a header, and `subjectTokenFile` cannot be set with it; either
+  mistake rejects the configuration at load. See "A deployment identity from
+  the request" below.
 
 An OpenAI model authentication block:
 
