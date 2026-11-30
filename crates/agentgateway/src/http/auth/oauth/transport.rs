@@ -20,8 +20,8 @@ use crate::http::oauth::{
 };
 use crate::http::{self, Body};
 use crate::json;
-use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::PolicyClient;
+use crate::proxy::{ProxyError, dtrace};
 use crate::telemetry::metrics::{OutboundCallKind, OutboundCallSubtype};
 use crate::types::agent::{BackendTrafficPolicy, SimpleBackendReference};
 
@@ -107,14 +107,13 @@ impl TokenResponse {
 			})?;
 			let issued = OAuthTokenType::from_urn(issued).ok_or_else(|| {
 				BackendAuthError::credential_provider(anyhow!(
-					"token exchange returned unusable issued_token_type: {issued}"
+					"token exchange returned an unusable issued_token_type"
 				))
 			})?;
 			if issued != OAuthTokenType::IdJag {
 				return Err(
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned issued_token_type {}, expected {}",
-						issued.as_str(),
+						"token exchange returned an issued_token_type other than the expected {}",
 						OAuthTokenType::IdJag.as_str()
 					))
 					.into(),
@@ -125,7 +124,7 @@ impl TokenResponse {
 			{
 				return Err(
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned unsupported token_type for id-jag: {token_type}",
+						"token exchange returned an unsupported token_type for id-jag",
 					))
 					.into(),
 				);
@@ -143,7 +142,7 @@ impl TokenResponse {
 			if !token_type.eq_ignore_ascii_case("Bearer") {
 				return Err(
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned unsupported token_type: {token_type}",
+						"token exchange returned an unsupported token_type",
 					))
 					.into(),
 				);
@@ -153,15 +152,14 @@ impl TokenResponse {
 			{
 				let issued = OAuthTokenType::from_urn(issued).ok_or_else(|| {
 					BackendAuthError::credential_provider(anyhow!(
-						"token exchange returned unusable issued_token_type: {issued}"
+						"token exchange returned an unusable issued_token_type"
 					))
 				})?;
 				// Requested token types must match the response
 				if issued != expected {
 					return Err(
 						BackendAuthError::credential_provider(anyhow!(
-							"token exchange returned issued_token_type {}, expected {}",
-							issued.as_str(),
+							"token exchange returned an issued_token_type other than the expected {}",
 							expected.as_str()
 						))
 						.into(),
@@ -233,7 +231,7 @@ impl<'a> From<&'a OAuthTokenExchangeAuth> for TokenRequestSpec<'a> {
 			path: &auth.path,
 			grant_type: auth.grant_type,
 			encoding: auth.request_encoding,
-			require_expiry: auth.subject_token_file.is_some(),
+			require_expiry: auth.is_deployment_identity(),
 			client_auth: auth.client_auth.as_ref(),
 			audiences: &auth.audiences,
 			scopes: &auth.scopes,
@@ -275,11 +273,32 @@ pub(super) async fn request_token(
 		.insert(BackendRequestTimeout(DEFAULT_TOKEN_ENDPOINT_TIMEOUT));
 
 	let started = Instant::now();
-	let resp = client
-		.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
-		.call_reference_with_policies(req, spec.target, spec.policies)
-		.await
-		.map_err(classify_token_endpoint_call_error)?;
+	// The exchange's bodies hold the subject token and the issued credential, so the call is
+	// kept out of any debug trace; the trace records only that it happened and its status.
+	let resp = dtrace::untraced(
+		client
+			.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
+			.call_reference_with_policies(req, spec.target, spec.policies),
+	)
+	.await;
+	dtrace::trace(|trace| {
+		let (severity, details) = match &resp {
+			Ok(resp) if resp.status().is_success() => (
+				dtrace::Severity::Info,
+				format!("token endpoint answered {}", resp.status()),
+			),
+			Ok(resp) => (
+				dtrace::Severity::Warn,
+				format!("token endpoint answered {}", resp.status()),
+			),
+			Err(_) => (
+				dtrace::Severity::Error,
+				"token endpoint call failed".to_string(),
+			),
+		};
+		trace.policy_event(severity, "oauth_token_exchange", details)
+	});
+	let resp = resp.map_err(classify_token_endpoint_call_error)?;
 
 	let status = resp.status();
 	let limit = http::response_buffer_limit(&resp);
@@ -304,6 +323,7 @@ pub(super) async fn request_token(
 	let mut token = json::from_body_with_limit::<TokenResponse>(resp.into_body(), limit)
 		.await
 		.map_err(|e| {
+			// A decode error quotes the value it could not decode.
 			if spec.require_expiry || spec.encoding == TokenRequestEncoding::Json {
 				BackendAuthError::credential_provider(anyhow!("token exchange response decode failed"))
 			} else {
@@ -312,8 +332,8 @@ pub(super) async fn request_token(
 		})?
 		.into_token(spec.expected_issued_token_type.clone(), spec.require_expiry)?;
 	if !spec.require_expiry {
-		// Exchanges that take the subject from the request keep the standard
-		// handling: the cache applies its own default and safety margin.
+		// Exchanges of the caller's own credential keep the standard handling:
+		// the cache applies its own default and safety margin.
 		return Ok(token);
 	}
 	// A deployment identity token must carry a usable lifetime. It begins at
@@ -359,18 +379,27 @@ fn classify_token_endpoint_error(
 	deployment_identity: bool,
 ) -> FetchError {
 	let detailed = anyhow!("token exchange returned status {status}: {body}");
-	// A file-sourced subject is the gateway's own identity and its request shape
-	// is fixed by configuration, so a rejection means the provider no longer
-	// trusts that identity. Report it as such instead of as a gateway fault or a
-	// malformed client request.
-	if deployment_identity
-		&& matches!(
+	// A deployment identity is presented on the deployment's behalf and its
+	// request shape is fixed by configuration, so a rejection means the provider
+	// does not trust that identity. Report it as such instead of as a gateway
+	// fault or a malformed client request.
+	if deployment_identity {
+		if matches!(
 			status,
 			StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
 		) {
-		debug!(%status, "token endpoint rejected the deployment identity");
-		return BackendAuthError::rejected(anyhow!(
-			"token exchange rejected the deployment identity with status {status}"
+			debug!(%status, "token endpoint rejected the deployment identity");
+			return BackendAuthError::rejected(anyhow!(
+				"token exchange rejected the deployment identity with status {status}"
+			))
+			.into();
+		}
+		// Nothing in this exchange is the caller's to correct. Any other failure,
+		// such as throttling or an unknown path, is the provider's or the
+		// configuration's, never an invalid client request.
+		warn!(%status, "deployment identity token exchange returned non-success status");
+		return BackendAuthError::credential_provider(anyhow!(
+			"token exchange returned status {status}"
 		))
 		.into();
 	}

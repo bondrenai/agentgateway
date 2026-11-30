@@ -57,6 +57,16 @@ pub struct OAuthTokenExchangeAuth {
 	/// Standalone configuration only; never derived from request data.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	subject_token_file: Option<PathBuf>,
+	/// Treat a subject token read from the request (see `subjectToken.source`) as
+	/// an identity the deployment presents, the way `subjectTokenFile` is treated,
+	/// not as the caller's own credential. Use it when a trusted caller attaches
+	/// the token. The token must be a JWT that has not expired, a token endpoint
+	/// that refuses it is reported as a refused backend credential (401), and the
+	/// issued token must carry a usable expiry. The source must be a header,
+	/// which is removed before the request goes upstream, and `subjectTokenFile`
+	/// cannot be set with it. Standalone configuration only.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	deployment_identity: bool,
 	/// Where the subject token is read from, and its token type. Defaults to the
 	/// Authorization Bearer header with token type access_token.
 	#[serde(default)]
@@ -201,6 +211,25 @@ impl OAuthTokenExchangeAuth {
 				return Err("subjectTokenFile requires JWT or ID token type".into());
 			}
 		}
+		if self.deployment_identity {
+			if !matches!(
+				self.subject_token.token_type,
+				OAuthTokenType::Jwt | OAuthTokenType::IdToken
+			) {
+				return Err("deploymentIdentity requires JWT or ID token type".into());
+			}
+			// The identity is read from the request and must be removed before the request goes
+			// upstream. An expression cannot be removed; a header is the one source needed.
+			if !matches!(
+				self.subject_token.source,
+				AuthorizationLocation::Header { .. }
+			) {
+				return Err("deploymentIdentity requires a header subjectToken.source".into());
+			}
+			if self.subject_token_file.is_some() {
+				return Err("deploymentIdentity cannot be combined with subjectTokenFile".into());
+			}
+		}
 		if self.request_encoding == TokenRequestEncoding::Json
 			&& (self.audiences.len() > 1 || self.resources.len() > 1)
 		{
@@ -341,6 +370,7 @@ impl OAuthTokenExchangeAuth {
 			grant_type,
 			request_encoding: TokenRequestEncoding::default(),
 			subject_token_file: None,
+			deployment_identity: false,
 			subject_token,
 			actor_token,
 			audiences: t.audiences,
@@ -355,6 +385,13 @@ impl OAuthTokenExchangeAuth {
 		};
 		auth.validate_load().map_err(ProtoError::Generic)?;
 		Ok(auth)
+	}
+
+	/// Whether the subject token is an identity the deployment presents: a token
+	/// file, or a request source marked `deploymentIdentity`. Otherwise it is the
+	/// caller's own credential.
+	fn is_deployment_identity(&self) -> bool {
+		self.subject_token_file.is_some() || self.deployment_identity
 	}
 
 	fn requested_token_type_param(&self) -> Option<OAuthTokenType> {
@@ -418,13 +455,7 @@ impl OAuthTokenExchangeAuth {
 			.ok_or_else(|| {
 				BackendAuthError::local(anyhow::anyhow!("workload identity token unavailable"))
 			})?;
-		#[derive(serde::Deserialize)]
-		struct Exp {
-			exp: u64,
-		}
-		if !decode_unverified_jwt_claims::<Exp>(&token)
-			.is_some_and(|claims| claims.exp > jsonwebtoken::get_current_timestamp() + 15)
-		{
+		if !is_unexpired_jwt(&token) {
 			return Err(
 				BackendAuthError::local(anyhow::anyhow!(
 					"workload identity token expired or malformed"
@@ -447,12 +478,19 @@ impl OAuthTokenExchangeAuth {
 		subject: Option<String>,
 	) -> Result<ExchangeRequest, ProxyError> {
 		// Extract everything up front so a bad request fails before we touch it.
+		let from_request = subject.is_none();
 		let subject_token = subject
 			.or_else(|| extract_subject_token(&self.subject_token.source, req))
 			.ok_or_else(|| {
 				debug!(source=?self.subject_token.source, "oauth token exchange subject token missing");
 				ProxyError::InvalidRequest
 			})?;
+		// A deployment identity from the request gets the check a token file gets.
+		// The request is at fault here, not the provider, so it is not a refusal.
+		if from_request && self.deployment_identity && !is_unexpired_jwt(&subject_token) {
+			debug!("oauth token exchange deployment identity token expired or malformed");
+			return Err(ProxyError::InvalidRequest);
+		}
 		let actor = self
 			.actor_token
 			.as_ref()
@@ -960,6 +998,33 @@ fn decode_unverified_jwt_claims<T: DeserializeOwned>(token: &str) -> Option<T> {
 		.map(|decoded| decoded.claims)
 }
 
+/// A deployment identity has to be a JWT that is still valid when the token
+/// endpoint reads it. Checked locally so a stale token is not sent out.
+fn is_unexpired_jwt(token: &str) -> bool {
+	#[derive(serde::Deserialize)]
+	struct Exp {
+		exp: u64,
+	}
+	is_compact_jws(token)
+		&& decode_unverified_jwt_claims::<Exp>(token)
+			.is_some_and(|claims| claims.exp > jsonwebtoken::get_current_timestamp() + 15)
+}
+
+/// Three non-empty base64url segments. The decoder above never reads the signature,
+/// so without this a token with none, or with a malformed one, would be sent out.
+fn is_compact_jws(token: &str) -> bool {
+	let mut segments = 0;
+	token.split('.').all(|segment| {
+		segments += 1;
+		// Unpadded base64url never has a length of 1 modulo 4.
+		!segment.is_empty()
+			&& segment.len() % 4 != 1
+			&& segment
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+	}) && segments == 3
+}
+
 fn claim_satisfies(actor_value: Option<&Value>, expected: &Value) -> bool {
 	match expected {
 		Value::Array(allowed) => actor_value.is_some_and(|v| allowed.contains(v)),
@@ -986,7 +1051,7 @@ async fn fetch_token(
 	match auth.cache.as_ref() {
 		Some(cache) => {
 			cache
-				.get_or_insert_with(&req, auth.subject_token_file.is_some(), || {
+				.get_or_insert_with(&req, auth.is_deployment_identity(), || {
 					trace!("token exchange cache miss");
 					fetch_token_uncached(client, auth, &req)
 				})

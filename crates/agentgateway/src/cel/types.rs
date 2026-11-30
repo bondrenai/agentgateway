@@ -514,7 +514,40 @@ impl ExecutorResolver<'_> {
 		if let serde_json::Value::Object(obj) = &mut v {
 			obj.retain(|_k, v| v != &serde_json::Value::Null)
 		}
+		// A debug snapshot is read by a person and tends to be copied into a ticket. Header
+		// values marked sensitive (Authorization, Proxy-Authorization and anything named in
+		// config.sensitiveHeaders) are replaced, as `headers.redacted()` does for log expressions.
+		if let Some(request) = self.executor.request.as_ref() {
+			redact_sensitive_headers(v.pointer_mut("/request/headers"), request.headers.as_ref());
+		}
+		if let Some(response) = self.executor.response.as_ref() {
+			redact_sensitive_headers(
+				v.pointer_mut("/response/headers"),
+				response.headers.as_ref(),
+			);
+		}
+		// The headers of a terminated CONNECT tunnel are marked sensitive when it is accepted.
+		if let Some(source) = self.executor.source.deref() {
+			redact_sensitive_headers(
+				v.pointer_mut("/source/connectHeaders"),
+				&source.connect_headers,
+			);
+		}
 		v
+	}
+}
+
+/// Replaces, in a JSON snapshot of a header map, every header that carries a sensitive value.
+fn redact_sensitive_headers(snapshot: Option<&mut serde_json::Value>, headers: &http::HeaderMap) {
+	let Some(serde_json::Value::Object(snapshot)) = snapshot else {
+		return;
+	};
+	for (name, value) in headers {
+		if value.is_sensitive()
+			&& let Some(entry) = snapshot.get_mut(name.as_str())
+		{
+			*entry = serde_json::Value::String(Headers::REDACTED.to_string());
+		}
 	}
 }
 
