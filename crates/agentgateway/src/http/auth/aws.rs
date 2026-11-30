@@ -8,8 +8,12 @@ use aws_config::{BehaviorVersion, SdkConfig};
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials;
 use aws_credential_types::provider::error::CredentialsError;
+use aws_sdk_sts::operation::assume_role::AssumeRoleError;
 use aws_sigv4::http_request::{SignableBody, sign};
 use aws_sigv4::sign::v4::SigningParams;
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_types::region::Region;
 use regex::Regex;
 use secrecy::{ExposeSecret, SecretString};
@@ -710,7 +714,49 @@ pub(super) async fn sign_request(
 	Ok(())
 }
 
+/// STS refused the AssumeRole call for a configured role: the role is gone, its
+/// trust policy no longer admits the caller, the external ID does not match, or
+/// the ARN is not one STS accepts. The message carries only the STS error code
+/// and status; the STS error text and the request parameters stay out of it.
+#[derive(Debug, thiserror::Error)]
+#[error("STS refused to assume the configured role: {code} (status {status})")]
+struct AssumeRoleRefused {
+	code: String,
+	status: u16,
+}
+
+/// STS error codes that refuse the role itself. Everything else STS can answer
+/// (throttling, an invalid or expired caller credential, a server fault) is
+/// about the caller or STS, not the role, and stays a provider failure.
+const ASSUME_ROLE_REFUSAL_CODES: [&str; 2] = ["AccessDenied", "ValidationError"];
+
+impl AssumeRoleRefused {
+	/// Only the outermost error is inspected. A failure to load the source
+	/// credentials reaches here as a construction or dispatch failure of the
+	/// AssumeRole call, never as its service error, so trouble with the gateway's
+	/// own credentials is not mistaken for a refusal of the configured role.
+	fn from_credentials_error(error: &CredentialsError) -> Option<Self> {
+		let CredentialsError::ProviderError(_) = error else {
+			return None;
+		};
+		let SdkError::ServiceError(refusal) = std::error::Error::source(error)?
+			.downcast_ref::<SdkError<AssumeRoleError, HttpResponse>>()?
+		else {
+			return None;
+		};
+		let status = refusal.raw().status();
+		let code = refusal.err().code()?;
+		(status.is_client_error() && ASSUME_ROLE_REFUSAL_CODES.contains(&code)).then(|| Self {
+			code: code.to_string(),
+			status: status.as_u16(),
+		})
+	}
+}
+
 fn classify_aws_credentials_error(error: anyhow::Error) -> BackendAuthError {
+	if error.is::<AssumeRoleRefused>() {
+		return BackendAuthError::Rejected(error);
+	}
 	let is_provider_failure = error
 		.downcast_ref::<CredentialsError>()
 		.is_some_and(|error| {
@@ -898,7 +944,20 @@ async fn load_assumed_credentials(
 			let provider = builder
 				.build_from_provider(source_credentials_provider.clone())
 				.await;
-			Ok(provider.provide_credentials().await?)
+			provider.provide_credentials().await.map_err(|error| {
+				match AssumeRoleRefused::from_credentials_error(&error) {
+					Some(refused) => {
+						debug!(
+							role_arn = %assume_role.role_arn,
+							code = %refused.code,
+							status = refused.status,
+							"STS refused to assume the configured role"
+						);
+						anyhow::Error::new(refused)
+					},
+					None => error.into(),
+				}
+			})
 		})
 		.await
 }
@@ -957,6 +1016,131 @@ mod credential_error_tests {
 				BackendAuthError::CredentialProvider(_)
 			));
 		}
+	}
+
+	/// What `AssumeRoleProvider` returns when STS answers the AssumeRole call
+	/// with an error.
+	fn sts_answer(status: u16, code: &str, message: &str) -> CredentialsError {
+		CredentialsError::provider_error(sts_service_error(status, code, message))
+	}
+
+	fn sts_service_error(
+		status: u16,
+		code: &str,
+		message: &str,
+	) -> SdkError<AssumeRoleError, HttpResponse> {
+		SdkError::service_error(
+			AssumeRoleError::generic(
+				aws_smithy_types::error::ErrorMetadata::builder()
+					.code(code)
+					.message(message)
+					.build(),
+			),
+			HttpResponse::new(
+				status.try_into().expect("valid status"),
+				aws_smithy_types::body::SdkBody::empty(),
+			),
+		)
+	}
+
+	/// Maps the provider's error the way the AssumeRole fetch does, then
+	/// classifies it the way `sign_request` does.
+	fn classify_assume_role_error(error: CredentialsError) -> BackendAuthError {
+		classify_aws_credentials_error(match AssumeRoleRefused::from_credentials_error(&error) {
+			Some(refused) => anyhow::Error::new(refused),
+			None => error.into(),
+		})
+	}
+
+	#[test]
+	fn role_refused_by_sts_is_a_rejected_credential() {
+		// A deleted role, a changed trust policy and a wrong or missing external
+		// ID all answer AccessDenied; an ARN STS does not accept, ValidationError.
+		for (status, code) in [(403, "AccessDenied"), (400, "ValidationError")] {
+			let error = classify_assume_role_error(sts_answer(status, code, "refused"));
+			assert!(
+				matches!(error, BackendAuthError::Rejected(_)),
+				"{code}: {error:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn sts_faults_and_caller_credential_errors_stay_provider_failures() {
+		let answers = [
+			// Throttling is a 400 on the query protocol.
+			(400, "Throttling"),
+			(503, "ServiceUnavailable"),
+			(500, "InternalFailure"),
+			// A server fault is not a refusal whatever code it carries.
+			(500, "AccessDenied"),
+			// The gateway's own credentials, not the configured role.
+			(403, "InvalidClientTokenId"),
+			(403, "SignatureDoesNotMatch"),
+			(400, "ExpiredToken"),
+			(400, "ExpiredTokenException"),
+		];
+		for (status, code) in answers {
+			let error = classify_assume_role_error(sts_answer(status, code, "not a refusal"));
+			assert!(
+				matches!(error, BackendAuthError::CredentialProvider(_)),
+				"{code} {status}: {error:?}"
+			);
+		}
+		// STS could not be reached or did not answer in time.
+		let unreachable = [
+			SdkError::dispatch_failure(aws_smithy_runtime_api::client::result::ConnectorError::io(
+				"connection reset".into(),
+			)),
+			SdkError::timeout_error("timed out"),
+		];
+		for error in unreachable {
+			let error: SdkError<AssumeRoleError, HttpResponse> = error;
+			let error = classify_assume_role_error(CredentialsError::provider_error(error));
+			assert!(
+				matches!(error, BackendAuthError::CredentialProvider(_)),
+				"{error:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn refused_source_credentials_are_not_a_refused_role() {
+		// The gateway's own identity was refused while loading the source
+		// credentials (here a source profile that itself assumes a role). It
+		// reaches the AssumeRole call as a failure to build the request.
+		let source = sts_answer(403, "AccessDenied", "the gateway's own role was refused");
+		let error: SdkError<AssumeRoleError, HttpResponse> = SdkError::construction_failure(source);
+		let error = classify_assume_role_error(CredentialsError::provider_error(error));
+		assert!(
+			matches!(error, BackendAuthError::CredentialProvider(_)),
+			"{error:?}"
+		);
+
+		// The source provider failing on its own is never a refusal either.
+		let error = classify_assume_role_error(sts_answer(403, "AccessDenied", "refused"));
+		assert!(matches!(error, BackendAuthError::Rejected(_)));
+		for error in [
+			CredentialsError::not_loaded(std::io::Error::other("no credentials in the chain")),
+			CredentialsError::provider_error(std::io::Error::other("web identity exchange failed")),
+		] {
+			let error = classify_assume_role_error(error);
+			assert!(!matches!(error, BackendAuthError::Rejected(_)), "{error:?}");
+		}
+	}
+
+	#[test]
+	fn refusal_text_carries_only_the_code_and_status() {
+		let sts_text = "1 validation error detected: Value 'tenant-external-id' at 'externalId' \
+			failed to satisfy constraint";
+		let error = classify_assume_role_error(sts_answer(400, "ValidationError", sts_text));
+		let shown = format!("{error} / {error:?}");
+		assert_eq!(
+			error.to_string(),
+			"STS refused to assume the configured role: ValidationError (status 400)"
+		);
+		assert!(!shown.contains("tenant-external-id"), "{shown}");
+		assert!(!shown.contains("validation error detected"), "{shown}");
 	}
 }
 
@@ -1526,5 +1710,32 @@ mod assume_role_cache_tests {
 		assert!(err.is_err());
 		fetch(&cache, k, &calls, None).await.unwrap();
 		assert_eq!(calls.load(Ordering::Relaxed), 2);
+	}
+
+	#[tokio::test]
+	async fn refused_role_is_not_cached_and_stays_a_refusal() {
+		let cache = AwsAssumeRoleCache::default();
+		let calls = AtomicUsize::new(0);
+		let k = key("backend", &[]);
+		for _ in 0..2 {
+			let err = cache
+				.get_or_fetch(k.clone(), || {
+					calls.fetch_add(1, Ordering::Relaxed);
+					std::future::ready(Err(anyhow::Error::new(AssumeRoleRefused {
+						code: "AccessDenied".to_string(),
+						status: 403,
+					})))
+				})
+				.await
+				.expect_err("a refusal is an error");
+			assert!(matches!(
+				classify_aws_credentials_error(err),
+				BackendAuthError::Rejected(_)
+			));
+		}
+		// Each request asks STS again, so a restored role works on the next one.
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+		fetch(&cache, k, &calls, None).await.unwrap();
+		assert_eq!(calls.load(Ordering::Relaxed), 3);
 	}
 }

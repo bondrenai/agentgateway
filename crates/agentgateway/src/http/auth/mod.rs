@@ -129,9 +129,11 @@ pub enum BackendAuthError {
 	Local(anyhow::Error),
 	#[error(transparent)]
 	CredentialProvider(anyhow::Error),
-	/// The provider refused the gateway's own deployment identity, for example a
-	/// revoked workload identity. Kept apart from gateway and provider faults so a
-	/// caller can tell a credential that no longer works from an outage.
+	/// The provider refused the credential the backend is configured with: the
+	/// gateway's own deployment identity, for example a revoked workload identity,
+	/// or an AWS role that STS will not let the gateway assume. Kept apart from
+	/// gateway and provider faults so a caller can tell a credential that no
+	/// longer works from an outage.
 	#[error(transparent)]
 	Rejected(anyhow::Error),
 }
