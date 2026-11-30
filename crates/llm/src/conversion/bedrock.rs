@@ -3088,35 +3088,16 @@ pub mod from_responses {
 				},
 				InputItem::Item(Item::Reasoning(reasoning)) => {
 					// Signed reasoning replays from encrypted_content alone; clients may drop content.
-					let content: Vec<_> = match reasoning
+					// Reasoning text without that carrier has no signature, and Bedrock rejects an
+					// unsigned thinking block, so it is dropped, as when replaying Messages.
+					let content: Vec<_> = reasoning
 						.encrypted_content
 						.as_deref()
 						.and_then(ReasoningCarrier::decode)
-					{
-						Some(blocks) => blocks
-							.into_iter()
-							.map(ReasoningCarrier::into_bedrock)
-							.collect(),
-						None => reasoning
-							.content
-							.unwrap_or_default()
-							.into_iter()
-							.map(|part| {
-								let responses::ReasoningItemContent::ReasoningText(text) = part;
-								text.text
-							})
-							.map(|text| {
-								bedrock::ContentBlock::ReasoningContent(
-									bedrock::ReasoningContentBlock::Structured {
-										reasoning_text: bedrock::ReasoningText {
-											text,
-											signature: None,
-										},
-									},
-								)
-							})
-							.collect(),
-					};
+						.unwrap_or_default()
+						.into_iter()
+						.map(ReasoningCarrier::into_bedrock)
+						.collect();
 					if !content.is_empty() {
 						helpers::push_or_merge_message(
 							&mut messages,
