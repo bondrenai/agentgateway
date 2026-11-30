@@ -363,14 +363,23 @@ fn classify_token_endpoint_error(
 	// is fixed by configuration, so a rejection means the provider no longer
 	// trusts that identity. Report it as such instead of as a gateway fault or a
 	// malformed client request.
-	if deployment_identity
-		&& matches!(
+	if deployment_identity {
+		if matches!(
 			status,
 			StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
 		) {
-		debug!(%status, "token endpoint rejected the deployment identity");
-		return BackendAuthError::rejected(anyhow!(
-			"token exchange rejected the deployment identity with status {status}"
+			debug!(%status, "token endpoint rejected the deployment identity");
+			return BackendAuthError::rejected(anyhow!(
+				"token exchange rejected the deployment identity with status {status}"
+			))
+			.into();
+		}
+		// Nothing in this exchange is the caller's to correct. Any other failure,
+		// such as throttling or an unknown path, is the provider's or the
+		// configuration's, never an invalid client request.
+		warn!(%status, "deployment identity token exchange returned non-success status");
+		return BackendAuthError::credential_provider(anyhow!(
+			"token exchange returned status {status}"
 		))
 		.into();
 	}
