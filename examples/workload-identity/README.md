@@ -65,9 +65,10 @@ token-endpoint response bodies are never included in rejection logs.
 
 When the token endpoint refuses a file-sourced subject with 400, 401 or 403, the
 gateway answers the caller with 401: the provider no longer trusts the
-deployment identity. Other token-endpoint failures keep their existing mapping
-(502 for provider faults), and a missing or expired token file is a 500. No static API-key fallback or inference retry is
-added by these options. Existing issued tokens may remain valid at the provider
+deployment identity. Any other failure status from the token endpoint,
+throttling included, is a 502: nothing in such an exchange is the caller's to
+correct. A missing or expired token file is a 500. No static API-key fallback
+or inference retry is added by these options. Existing issued tokens may remain valid at the provider
 until their expiration; application-side connection revocation should stop new
 admissions immediately.
 

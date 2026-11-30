@@ -2908,8 +2908,9 @@ async fn workload_identity_rejection_is_not_reported_as_a_gateway_fault() {
 			::http::StatusCode::UNAUTHORIZED
 		);
 	}
-	// Provider outages and throttling are not a verdict on the identity.
-	for status in [429, 500, 503] {
+	// Provider outages and throttling are not a verdict on the identity, and they
+	// are not the caller's doing either: every other status is a provider failure.
+	for status in [404, 429, 500, 503] {
 		let mock = mock_token_endpoint(ResponseTemplate::new(status)).await;
 		let mut a = base_auth(endpoint(&mock));
 		a.subject_token_file = Some("/identity/token".into());
@@ -2923,11 +2924,16 @@ async fn workload_identity_rejection_is_not_reported_as_a_gateway_fault() {
 		.unwrap()
 		.into_proxy_error();
 		assert!(
-			!matches!(
+			matches!(
 				err,
-				ProxyError::BackendAuthenticationFailed(BackendAuthError::Rejected(_))
+				ProxyError::BackendAuthenticationFailed(BackendAuthError::CredentialProvider(_))
 			),
 			"status {status}: {err:?}"
+		);
+		assert_eq!(
+			err.into_response_with_grpc(false).status(),
+			::http::StatusCode::BAD_GATEWAY,
+			"status {status}"
 		);
 	}
 	// A request-sourced subject keeps the existing mapping.
