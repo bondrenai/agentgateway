@@ -39,7 +39,18 @@ For Bedrock, which a customer funds through a role in their own account, it also
 - that the caller secret and the `x-bondren-*` headers reach neither STS nor Bedrock, and that no
   AWS credential or external ID is written to the log store or the gateways' output;
 - that a role STS refuses is a 401, while STS throttling or failing, and STS refusing the
-  gateway's own identity, stay 5xx.
+  gateway's own identity, stay 5xx;
+- how thinking is asked for: adaptive thinking with the effort where the model has it, otherwise
+  a token budget that stays below `max_output_tokens`, is left out when no budget of 1,024 tokens
+  fits, and is left out when the request forces a tool;
+- that reasoning without a signature is not replayed, and signed reasoning is.
+
+The Bedrock checks use three inference profiles the catalog prices.
+`us.anthropic.claude-sonnet-5-5` thinks adaptively; no check forces a tool on it, because
+Anthropic documents that Claude Sonnet 5.5 refuses a forced tool choice on every request.
+`us.anthropic.claude-haiku-4-5-20251001-v1:0` thinks on a token budget and is the model of the
+live run below. `us.anthropic.claude-haiku-5-5` thinks adaptively and is documented to take a
+forced tool. No check sends a service tier to Bedrock (see the live run).
 
 The gateway finds STS through the AWS SDK, so the kit points it at the stub with
 `AWS_ENDPOINT_URL_STS`; Bedrock is redirected per route with `params.baseUrl`. The gateway's own
@@ -47,15 +58,11 @@ credential is a static key in one container and, as in production, a web identit
 second one (`AWS_WEB_IDENTITY_TOKEN_FILE`, exchanged at the stub).
 
 A `GAP` line is a known upstream limitation that the fork does not change. It is reported, not
-failed, and the check will start passing by itself if upstream fixes it. Today there are five.
+failed, and the check will start passing by itself if upstream fixes it. Today there are three.
 The Responses to chat-completions conversion drops `input_image` parts, so an image never reaches
-a Gemini model. The other four are in the Responses to Converse conversion:
+a Gemini model. The other two are in the Responses to Converse conversion:
 
 - a function tool's `strict` flag is dropped;
-- reasoning text without a signature is replayed as a `reasoningContent` block without one, where
-  the Responses to Anthropic conversion drops it;
-- a `max_tokens` stop is reported as `incomplete_details.reason: max_tokens`, not
-  `max_output_tokens`, so the product reads it as a failed call;
 - every Bedrock error reaches the caller as `invalid_request_error` with no code. Bedrock's error
   type stays in the `x-amzn-errortype` response header.
 
@@ -83,9 +90,28 @@ the request credential, and removed from anything the script prints; it is never
 command line or written to disk. `--only claude` or `--only gemini` needs only that provider's
 key file.
 
-Bedrock has no live checks. What a stub cannot prove for it is unchecked: that Claude on Bedrock
-accepts replayed signed reasoning, a `text.format` schema and the cache points, and what its real
-error bodies look like.
+### Bedrock, observed live
+
+The kit has no live Bedrock mode. On 2026-11-29 the product's request shapes were sent by hand
+through a candidate image to Bedrock in `us-east-1`, on routes in the product's shape, with a
+role assumed with an external ID and the model `us.anthropic.claude-haiku-4-5-20251001-v1:0`.
+The account could not call the Claude 5.5 models (403), so nothing here speaks for them or for
+adaptive thinking on Bedrock.
+
+- Worked: route matching and its 404s; the 401 for a role assumed with no external ID or a wrong
+  one; plain text; a forced tool; `text.format`; an image; a tool loop that replays signed
+  reasoning, so Bedrock accepts `"status": null` in a `toolResult`; and a 403 passed through with
+  `x-amzn-errortype: AccessDeniedException:...`, for a model outside the role's policy and for a
+  model the account cannot use.
+- `service_tier: flex` was refused: `The provided service tier is not supported for this model.`
+  The gateway passes a tier it is given on to Converse as `serviceTier`, so the product sends no
+  tier to Bedrock.
+- An output-limit stop came back as `incomplete_details.reason: "max_tokens"`, where the
+  Responses API says `max_output_tokens`. The product, and `product.py`, read both.
+- Three requests were refused with a 400, each of which the fork now fixes (see the patch list in
+  [../README.md](../README.md)) and a stub check covers: reasoning replayed without its
+  signature, a thinking budget next to a forced tool, and a thinking budget not below
+  `max_output_tokens`. Send them again live after any change to the conversion.
 
 The models are `claude-haiku-5-5`, `claude-sonnet-5-5` for the second structured-output check,
 and `gemini-3.5-flash-lite`; `CONFORMANCE_CLAUDE_MODEL`, `CONFORMANCE_CLAUDE_STRUCTURED_MODEL` and

@@ -37,10 +37,15 @@ CLAUDE_MODEL = os.environ.get("CONFORMANCE_CLAUDE_MODEL", "claude-haiku-5-5")
 # on through text.format rather than a forced tool.
 CLAUDE_STRUCTURED_MODEL = os.environ.get("CONFORMANCE_CLAUDE_STRUCTURED_MODEL", "claude-sonnet-5-5")
 GEMINI_MODEL = os.environ.get("CONFORMANCE_GEMINI_MODEL", "gemini-3.5-flash-lite")
-# Bedrock inference profiles the built-in catalog prices. The second one thinks on a token budget
-# and has a colon in its name, which the request path and its signature must carry.
+# Bedrock inference profiles the built-in catalog prices, one for each way a request is shaped.
+# BEDROCK_MODEL thinks adaptively. Anthropic documents that Claude Sonnet 5.5 refuses a forced
+# tool choice on every request, so no check forces a tool on it. BEDROCK_BUDGET_MODEL thinks on a
+# token budget and takes a forced tool; it is the model the live Bedrock run used, and the colon in
+# its name must survive in the request path and its signature. BEDROCK_ADAPTIVE_TOOL_MODEL thinks
+# adaptively and is documented to take a forced tool.
 BEDROCK_MODEL = "us.anthropic.claude-sonnet-5-5"
-BEDROCK_LEGACY_MODEL = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+BEDROCK_BUDGET_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+BEDROCK_ADAPTIVE_TOOL_MODEL = "us.anthropic.claude-haiku-5-5"
 
 # Stub-mode models. Their rates and thinking tags are pinned in CATALOG so the expected cost of a
 # request does not move when upstream refreshes its built-in catalog. Rates are per million tokens.
@@ -58,7 +63,8 @@ CATALOG = {"providers": {
     "gcp.gemini": {"models": {"gemini-conformance": {"rates": RATES}}},
     "aws.bedrock": {"models": {
         BEDROCK_MODEL: {"rates": RATES, "tags": ["adaptive_thinking"]},
-        BEDROCK_LEGACY_MODEL: {"rates": RATES, "tags": ["legacy_thinking"]},
+        BEDROCK_BUDGET_MODEL: {"rates": RATES, "tags": ["legacy_thinking"]},
+        BEDROCK_ADAPTIVE_TOOL_MODEL: {"rates": RATES, "tags": ["adaptive_thinking"]},
     }},
 }}
 
@@ -76,7 +82,7 @@ TARGET_TENANT = str(uuid.uuid4())
 AMBIENT_REGION = "eu-central-1"
 BEDROCK_ROUTES = {
     "bedrock": {
-        "models": (BEDROCK_MODEL, BEDROCK_LEGACY_MODEL), "region": "us-west-2",
+        "models": (BEDROCK_MODEL, BEDROCK_BUDGET_MODEL, BEDROCK_ADAPTIVE_TOOL_MODEL), "region": "us-west-2",
         "roleArn": "arn:aws:iam::111122223333:role/BondrenBedrock",
         "externalId": "external-id-" + uuid.uuid4().hex, "sessionName": "bondren-conformance"},
     # The route as the product writes it: matched on the tenant as well, with prompt caching.
@@ -917,8 +923,8 @@ def bedrock_runtime_host(lab):
 
 @stub_check
 def bedrock_forced_strict_tool(lab):
-    reply = bedrock_call(lab, fixture("forced-strict-tool", BEDROCK_MODEL))
-    sent = bedrock_upstream(lab)["body"]
+    reply = bedrock_call(lab, fixture("forced-strict-tool", BEDROCK_BUDGET_MODEL))
+    sent = bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)["body"]
     spec = sent["toolConfig"]["tools"][0]["toolSpec"]
     same({key: spec.get(key) for key in ("name", "description", "inputSchema")},
          {"name": "probe_tool", "description": "Echo a word back.", "inputSchema": {"json": TOOL_SCHEMA}}, "upstream tool")
@@ -930,8 +936,9 @@ def bedrock_forced_strict_tool(lab):
 
 @stub_check
 def bedrock_strict_tool(lab):
-    bedrock_call(lab, fixture("forced-strict-tool", BEDROCK_MODEL)).parsed()
-    if bedrock_upstream(lab)["body"]["toolConfig"]["tools"][0]["toolSpec"].get("strict") is not True:
+    bedrock_call(lab, fixture("forced-strict-tool", BEDROCK_BUDGET_MODEL)).parsed()
+    sent = bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)["body"]
+    if sent["toolConfig"]["tools"][0]["toolSpec"].get("strict") is not True:
         raise Gap("the Responses to Converse conversion drops a function tool's strict flag (Converse has "
                   "toolSpec.strict), so Bedrock is not asked to hold the tool input to its schema (upstream "
                   "behaviour, unchanged by the fork)")
@@ -939,15 +946,15 @@ def bedrock_strict_tool(lab):
 
 @stub_check
 def bedrock_tool_loop_replays_signed_reasoning(lab):
-    first_body = fixture("forced-strict-tool", BEDROCK_MODEL)
+    first_body = fixture("forced-strict-tool", BEDROCK_BUDGET_MODEL)
     first = bedrock_call(lab, first_body).parsed()
-    bedrock_upstream(lab)
+    bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)
     second_body = product.replay_input(first_body, first, "Invalid input: echo must be the word pineapple.")
     # Reasoning another provider encrypted carries nothing Bedrock can read: it is dropped, not refused.
     second_body["input"].insert(1, {"type": "reasoning", "id": "rs_other", "summary": [],
                                     "encrypted_content": stubs.OPENAI_REASONING})
     second = bedrock_call(lab, second_body).parsed()
-    sent = bedrock_upstream(lab)["body"]
+    sent = bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)["body"]
     same(sent["messages"][1:], [
         {"role": "assistant", "content": [
             BEDROCK_THINKING,
@@ -962,9 +969,10 @@ def bedrock_tool_loop_replays_signed_reasoning(lab):
 
 
 @stub_check
-def bedrock_unsigned_reasoning(lab):
-    """Reasoning text without a signature (a reply's reasoning item whose encrypted_content was
-    lost, or one from a provider that does not sign) cannot be verified by Claude."""
+def bedrock_unsigned_reasoning_is_dropped(lab):
+    """Claude on Bedrock refuses a thinking block without its signature, so reasoning text that
+    has none is left out: a reasoning item from a provider that does not sign, or a reply's own
+    item once its encrypted_content is lost."""
     body = fixture("text", BEDROCK_MODEL)
     body["input"] = [
         body["input"][0],
@@ -975,13 +983,28 @@ def bedrock_unsigned_reasoning(lab):
         {"role": "user", "content": [{"type": "input_text", "text": "Again."}]},
     ]
     bedrock_call(lab, body).parsed()
-    assistant = bedrock_upstream(lab)["body"]["messages"][1]["content"]
-    if assistant != [{"text": "ok"}]:
-        same(assistant, [{"reasoningContent": {"reasoningText": {"text": "An unsigned thought."}}}, {"text": "ok"}],
-             "replayed assistant turn upstream")
-        raise Gap("the Responses to Converse conversion replays reasoning text that has no signature as a "
-                  "reasoningContent block without one, where the Responses to Anthropic conversion drops it "
-                  "(upstream behaviour, unchanged by the fork)")
+    same(bedrock_upstream(lab)["body"]["messages"][1], {"role": "assistant", "content": [{"text": "ok"}]},
+         "assistant turn upstream after unsigned reasoning")
+
+    first_body = fixture("forced-strict-tool", BEDROCK_BUDGET_MODEL)
+    first = bedrock_call(lab, first_body).parsed()
+    bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)
+    second_body = product.replay_input(first_body, first, "Invalid input: echo must be the word pineapple.")
+    stripped = [item.pop("encrypted_content") for item in second_body["input"] if item.get("type") == "reasoning"]
+    same(len(stripped), 1, "reasoning items in the reply")
+    bedrock_call(lab, second_body).parsed()
+    same(bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)["body"]["messages"][1], {"role": "assistant", "content": [
+        {"text": "Checking the supplied evidence."},
+        {"toolUse": {"toolUseId": "tooluse_conformance", "name": "probe_tool", "input": {"echo": stubs.TOOL_MARKER}}},
+    ]}, "replayed assistant turn upstream without its signature")
+
+
+def bedrock_adaptive(effort):
+    return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
+
+
+def bedrock_budget(tokens):
+    return {"thinking": {"type": "enabled", "budget_tokens": tokens}}
 
 
 @stub_check
@@ -993,26 +1016,57 @@ def bedrock_effort(lab):
         bedrock_call(lab, body).parsed()
         return bedrock_upstream(lab, model=model)["body"].get("additionalModelRequestFields")
 
-    def adaptive(effort):
-        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
-
-    same(thinking(BEDROCK_MODEL, "high"), adaptive("high"), "adaptive model, effort high")
-    same(thinking(BEDROCK_MODEL, "minimal"), adaptive("low"), "adaptive model, effort minimal")
+    same(thinking(BEDROCK_MODEL, "high"), bedrock_adaptive("high"), "adaptive model, effort high")
+    same(thinking(BEDROCK_MODEL, "minimal"), bedrock_adaptive("low"), "adaptive model, effort minimal")
     same(thinking(BEDROCK_MODEL, "none"), None, "adaptive model, effort none")
     same(thinking(BEDROCK_MODEL, None), None, "adaptive model, no effort")
-    same(thinking(BEDROCK_LEGACY_MODEL, "medium"), {"thinking": {"type": "enabled", "budget_tokens": 2048}},
-         "budget model, effort medium")
+    same(thinking(BEDROCK_BUDGET_MODEL, "medium"), bedrock_budget(2048), "budget model, effort medium")
+    # Bedrock refuses a budget that is not below the output limit, and one under 1024 tokens.
+    same(thinking(BEDROCK_BUDGET_MODEL, "high"), bedrock_budget(4095), "budget model, effort high at the output limit")
+    same(thinking(BEDROCK_BUDGET_MODEL, "high", 16000), bedrock_budget(4096), "budget model, effort high with room")
+    same(thinking(BEDROCK_BUDGET_MODEL, "high", 256), None, "budget model, effort high and a small output limit")
+
+
+@stub_check
+def bedrock_tool_loop_thinks_within_the_output_limit(lab):
+    """A tool loop with a reasoning effort and no forced tool: the thinking budget is kept below
+    max_output_tokens on both steps, and the second step replays the signed reasoning."""
+    first_body = fixture("tool-loop", BEDROCK_BUDGET_MODEL)
+    first = bedrock_call(lab, first_body).parsed()
+    sent = bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)["body"]
+    same([sent["inferenceConfig"], sent.get("additionalModelRequestFields")], [{"maxTokens": 2048}, bedrock_budget(2047)],
+         "output limit and thinking budget upstream")
+    expect("toolChoice" not in sent["toolConfig"], "a tool choice was sent for a request that has none")
+    same(first["calls"], BEDROCK_TOOL_CALL, "tool call")
+    second = bedrock_call(lab, product.replay_input(first_body, first, "Recorded.")).parsed()
+    sent = bedrock_upstream(lab, model=BEDROCK_BUDGET_MODEL)["body"]
+    same(sent["messages"][1]["content"][0], BEDROCK_THINKING, "replayed reasoning upstream")
+    same(sent.get("additionalModelRequestFields"), bedrock_budget(2047), "thinking budget on the second step")
+    expect(second["calls"], "empty second step")
 
 
 @stub_check
 def bedrock_background_request(lab):
-    """The product marks background work service_tier=flex, which Bedrock has: it is carried over."""
-    reply = bedrock_call(lab, fixture("background", BEDROCK_MODEL))
-    sent = bedrock_upstream(lab)["body"]
-    same(sent.get("serviceTier"), {"type": "flex"}, "upstream serviceTier")
-    same(sent.get("additionalModelRequestFields"),
-         {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, "effort upstream")
-    same(reply.parsed()["calls"], BEDROCK_TOOL_CALL, "tool call")
+    """Background work asks for a reasoning effort and forces a tool. Bedrock refuses a thinking
+    budget next to a forced tool, so a budget model is sent none; adaptive thinking is allowed
+    with one and is kept. The product sends no service tier to Bedrock."""
+    forced = {"tool": {"name": "probe_tool"}}
+
+    def sent_for(model, **changes):
+        body = fixture("background", model, **changes)
+        del body["service_tier"]
+        reply = bedrock_call(lab, body)
+        sent = bedrock_upstream(lab, model=model)["body"]
+        expect("serviceTier" not in sent, "a service tier was sent for a request that has none")
+        same(reply.parsed()["calls"], BEDROCK_TOOL_CALL, "tool call")
+        return [sent.get("additionalModelRequestFields"), sent["toolConfig"].get("toolChoice")]
+
+    same(sent_for(BEDROCK_BUDGET_MODEL), [None, forced], "budget model")
+    # Not only because the fixture's output limit leaves no room for a budget.
+    same(sent_for(BEDROCK_BUDGET_MODEL, max_output_tokens=16000), [None, forced], "budget model with room to think")
+    same(sent_for(BEDROCK_BUDGET_MODEL, max_output_tokens=16000, tool_choice="auto"),
+         [bedrock_budget(4096), {"auto": {}}], "budget model, tool not forced")
+    same(sent_for(BEDROCK_ADAPTIVE_TOOL_MODEL), [bedrock_adaptive("high"), forced], "adaptive model")
 
 
 @stub_check
@@ -1042,6 +1096,8 @@ def bedrock_image(lab):
 
 @stub_check
 def bedrock_output_limit(lab):
+    """Converse stops with max_tokens, and the reply says so as incomplete_details.reason
+    max_tokens rather than max_output_tokens. The product reads either as the output limit."""
     lab.stub.force(200, {
         "output": {"message": {"role": "assistant", "content": [{"text": "The answer begins"}]}},
         "stopReason": "max_tokens", "usage": {"inputTokens": 18, "outputTokens": 4, "totalTokens": 22}},
@@ -1053,11 +1109,6 @@ def bedrock_output_limit(lab):
     except product.OutputLimit:
         return
     except product.ContractError as err:
-        details = json.loads(reply.raw).get("incomplete_details")
-        if details == {"reason": "max_tokens"}:
-            raise Gap("a max_tokens stop comes back as incomplete_details.reason max_tokens, where the Responses "
-                      "API and the product say max_output_tokens: the product reads the reply as a failed call, "
-                      "not as the output limit (upstream behaviour, unchanged by the fork)")
         raise Failed("a max_tokens stop must read as the output limit, got: %s" % err)
     raise Failed("a max_tokens stop was reported as a completed reply")
 
