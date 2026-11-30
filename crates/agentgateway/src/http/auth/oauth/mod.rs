@@ -1005,8 +1005,22 @@ fn is_unexpired_jwt(token: &str) -> bool {
 	struct Exp {
 		exp: u64,
 	}
-	decode_unverified_jwt_claims::<Exp>(token)
-		.is_some_and(|claims| claims.exp > jsonwebtoken::get_current_timestamp() + 15)
+	is_compact_jws(token)
+		&& decode_unverified_jwt_claims::<Exp>(token)
+			.is_some_and(|claims| claims.exp > jsonwebtoken::get_current_timestamp() + 15)
+}
+
+/// Three non-empty base64url segments. The decoder above never reads the signature,
+/// so without this a token with none, or with a malformed one, would be sent out.
+fn is_compact_jws(token: &str) -> bool {
+	let mut segments = 0;
+	token.split('.').all(|segment| {
+		segments += 1;
+		!segment.is_empty()
+			&& segment
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+	}) && segments == 3
 }
 
 fn claim_satisfies(actor_value: Option<&Value>, expected: &Value) -> bool {

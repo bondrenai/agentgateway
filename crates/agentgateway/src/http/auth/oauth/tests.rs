@@ -3368,7 +3368,18 @@ async fn deployment_identity_without_a_usable_token_is_an_invalid_request() {
 		.unwrap();
 
 	let no_expiry = jwt_with_claims(&json!({"sub": "workspace-alpha"}));
+	// The claims are valid, only the shape is not: the signature is not checked here, but a
+	// token that is not three base64url segments is not a JWT.
+	let unsigned = identity_jwt("workspace-alpha", 600, "sig");
+	let unsigned = unsigned.trim_end_matches(".sig");
 	for (case, token) in [
+		("empty signature", Some(format!("{unsigned}."))),
+		(
+			"signature outside base64url",
+			Some(format!("{unsigned}.c2ln+/==")),
+		),
+		("two segments", Some(unsigned.to_string())),
+		("four segments", Some(format!("{unsigned}.sig.sig"))),
 		("missing", None),
 		("empty", Some(String::new())),
 		("blank", Some("   ".to_string())),
