@@ -58,6 +58,14 @@ pub struct OAuthTokenExchangeAuth {
 	/// Standalone configuration only; never derived from request data.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	subject_token_file: Option<PathBuf>,
+	/// Treat a subject token read from the request (see `subjectToken.source`) as
+	/// an identity the deployment presents, the way `subjectTokenFile` is treated,
+	/// not as the caller's own credential. Use it when a trusted caller attaches
+	/// the token. The token must be a JWT that has not expired, a token endpoint
+	/// that refuses it is reported as a refused backend credential (401), and the
+	/// issued token must carry a usable expiry. Standalone configuration only.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	deployment_identity: bool,
 	/// Where the subject token is read from, and its token type. Defaults to the
 	/// Authorization Bearer header with token type access_token.
 	#[serde(default)]
@@ -202,6 +210,13 @@ impl OAuthTokenExchangeAuth {
 				return Err("subjectTokenFile requires JWT or ID token type".into());
 			}
 		}
+		if self.deployment_identity
+			&& !matches!(
+				self.subject_token.token_type,
+				OAuthTokenType::Jwt | OAuthTokenType::IdToken
+			) {
+			return Err("deploymentIdentity requires JWT or ID token type".into());
+		}
 		if self.request_encoding == TokenRequestEncoding::Json
 			&& (self.audiences.len() > 1 || self.resources.len() > 1)
 		{
@@ -342,6 +357,7 @@ impl OAuthTokenExchangeAuth {
 			grant_type,
 			request_encoding: TokenRequestEncoding::default(),
 			subject_token_file: None,
+			deployment_identity: false,
 			subject_token,
 			actor_token,
 			audiences: t.audiences,
@@ -356,6 +372,13 @@ impl OAuthTokenExchangeAuth {
 		};
 		auth.validate_load().map_err(ProtoError::Generic)?;
 		Ok(auth)
+	}
+
+	/// Whether the subject token is an identity the deployment presents: a token
+	/// file, or a request source marked `deploymentIdentity`. Otherwise it is the
+	/// caller's own credential.
+	fn is_deployment_identity(&self) -> bool {
+		self.subject_token_file.is_some() || self.deployment_identity
 	}
 
 	fn requested_token_type_param(&self) -> Option<OAuthTokenType> {
@@ -419,13 +442,7 @@ impl OAuthTokenExchangeAuth {
 			.ok_or_else(|| {
 				BackendAuthError::local(anyhow::anyhow!("workload identity token unavailable"))
 			})?;
-		#[derive(serde::Deserialize)]
-		struct Exp {
-			exp: u64,
-		}
-		if !decode_unverified_jwt_claims::<Exp>(&token)
-			.is_some_and(|claims| claims.exp > jsonwebtoken::get_current_timestamp() + 15)
-		{
+		if !is_unexpired_jwt(&token) {
 			return Err(
 				BackendAuthError::local(anyhow::anyhow!(
 					"workload identity token expired or malformed"
@@ -448,27 +465,37 @@ impl OAuthTokenExchangeAuth {
 		subject: Option<String>,
 	) -> Result<ExchangeRequest, ProxyError> {
 		// Extract everything up front so a bad request fails before we touch it.
+		let from_request = subject.is_none();
 		let subject_token = subject
 			.or_else(|| extract_subject_token(&self.subject_token.source, req))
 			.ok_or_else(|| {
 				debug!(source=?self.subject_token.source, "oauth token exchange subject token missing");
 				ProxyError::InvalidRequest
 			})?;
-		// The subject token need not pass through a JWT policy. Decode JWT-shaped tokens directly so
-		// an expired credential still produces the 401 clients use to refresh. This is only a local
-		// expiry check, not a trust decision; the authorization server still validates the token.
-		#[derive(serde::Deserialize)]
-		struct ExpClaim {
-			exp: Option<f64>,
-		}
-		let expired = decode_unverified_jwt_claims::<ExpClaim>(&subject_token)
-			.and_then(|claims| claims.exp)
-			.is_some_and(|exp| exp <= jsonwebtoken::get_current_timestamp() as f64);
-		if expired {
-			let err = ProxyError::JwtAuthenticationFailure(jwt::TokenError::Invalid(
-				jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
-			));
-			return Err(McpResourceChallenge::wrap(req, err));
+		// A deployment identity from the request gets the check a token file gets.
+		// The request is at fault here, not the provider, so it is not a refusal.
+		if from_request && self.deployment_identity {
+			if !is_unexpired_jwt(&subject_token) {
+				debug!("oauth token exchange deployment identity token expired or malformed");
+				return Err(ProxyError::InvalidRequest);
+			}
+		} else {
+			// The subject token need not pass through a JWT policy. Decode JWT-shaped tokens directly so
+			// an expired credential still produces the 401 clients use to refresh. This is only a local
+			// expiry check, not a trust decision; the authorization server still validates the token.
+			#[derive(serde::Deserialize)]
+			struct ExpClaim {
+				exp: Option<f64>,
+			}
+			let expired = decode_unverified_jwt_claims::<ExpClaim>(&subject_token)
+				.and_then(|claims| claims.exp)
+				.is_some_and(|exp| exp <= jsonwebtoken::get_current_timestamp() as f64);
+			if expired {
+				let err = ProxyError::JwtAuthenticationFailure(jwt::TokenError::Invalid(
+					jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
+				));
+				return Err(McpResourceChallenge::wrap(req, err));
+			}
 		}
 		let actor = self
 			.actor_token
@@ -977,6 +1004,17 @@ fn decode_unverified_jwt_claims<T: DeserializeOwned>(token: &str) -> Option<T> {
 		.map(|decoded| decoded.claims)
 }
 
+/// A deployment identity has to be a JWT that is still valid when the token
+/// endpoint reads it. Checked locally so a stale token is not sent out.
+fn is_unexpired_jwt(token: &str) -> bool {
+	#[derive(serde::Deserialize)]
+	struct Exp {
+		exp: u64,
+	}
+	decode_unverified_jwt_claims::<Exp>(token)
+		.is_some_and(|claims| claims.exp > jsonwebtoken::get_current_timestamp() + 15)
+}
+
 fn claim_satisfies(actor_value: Option<&Value>, expected: &Value) -> bool {
 	match expected {
 		Value::Array(allowed) => actor_value.is_some_and(|v| allowed.contains(v)),
@@ -1003,7 +1041,7 @@ async fn fetch_token(
 	match auth.cache.as_ref() {
 		Some(cache) => {
 			cache
-				.get_or_insert_with(&req, auth.subject_token_file.is_some(), || {
+				.get_or_insert_with(&req, auth.is_deployment_identity(), || {
 					trace!("token exchange cache miss");
 					fetch_token_uncached(client, auth, &req)
 				})

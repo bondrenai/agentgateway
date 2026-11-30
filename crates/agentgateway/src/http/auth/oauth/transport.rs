@@ -233,7 +233,7 @@ impl<'a> From<&'a OAuthTokenExchangeAuth> for TokenRequestSpec<'a> {
 			path: &auth.path,
 			grant_type: auth.grant_type,
 			encoding: auth.request_encoding,
-			require_expiry: auth.subject_token_file.is_some(),
+			require_expiry: auth.is_deployment_identity(),
 			client_auth: auth.client_auth.as_ref(),
 			audiences: &auth.audiences,
 			scopes: &auth.scopes,
@@ -312,8 +312,8 @@ pub(super) async fn request_token(
 		})?
 		.into_token(spec.expected_issued_token_type.clone(), spec.require_expiry)?;
 	if !spec.require_expiry {
-		// Exchanges that take the subject from the request keep the standard
-		// handling: the cache applies its own default and safety margin.
+		// Exchanges of the caller's own credential keep the standard handling:
+		// the cache applies its own default and safety margin.
 		return Ok(token);
 	}
 	// A deployment identity token must carry a usable lifetime. It begins at
@@ -359,10 +359,10 @@ fn classify_token_endpoint_error(
 	deployment_identity: bool,
 ) -> FetchError {
 	let detailed = anyhow!("token exchange returned status {status}: {body}");
-	// A file-sourced subject is the gateway's own identity and its request shape
-	// is fixed by configuration, so a rejection means the provider no longer
-	// trusts that identity. Report it as such instead of as a gateway fault or a
-	// malformed client request.
+	// A deployment identity is presented on the deployment's behalf and its
+	// request shape is fixed by configuration, so a rejection means the provider
+	// does not trust that identity. Report it as such instead of as a gateway
+	// fault or a malformed client request.
 	if deployment_identity {
 		if matches!(
 			status,

@@ -156,6 +156,7 @@ fn exchange_req(subject: &str, token_type: &str) -> ExchangeRequest {
 #[rstest]
 #[case::same_request_cached(same_request_cached_case())]
 #[case::per_subject_token_type(caches_per_subject_token_type_case())]
+#[case::per_subject_token(caches_per_subject_token_case())]
 #[case::missing_expires_in(missing_expires_in_falls_back_to_default_ttl_case())]
 #[case::expired_subject(expired_subject_not_cached_case())]
 #[tokio::test]
@@ -247,6 +248,38 @@ fn caches_per_subject_token_type_case() -> CacheScenario {
 			},
 		],
 		expected_tokens: vec!["access-token", "jwt-token", "access-token"],
+		expected_calls: 2,
+	}
+}
+
+// Two subjects that differ in nothing but the token never share an entry.
+fn caches_per_subject_token_case() -> CacheScenario {
+	let jwt = "urn:ietf:params:oauth:token-type:jwt";
+	CacheScenario {
+		cache: InMemoryTokenCache::default(),
+		fetches: vec![
+			CacheFetch {
+				req: exchange_req("subject-a", jwt),
+				access_token: "token-a",
+				expires_in: Some(3600),
+			},
+			CacheFetch {
+				req: exchange_req("subject-b", jwt),
+				access_token: "token-b",
+				expires_in: Some(3600),
+			},
+			CacheFetch {
+				req: exchange_req("subject-a", jwt),
+				access_token: "other-token",
+				expires_in: Some(3600),
+			},
+			CacheFetch {
+				req: exchange_req("subject-b", jwt),
+				access_token: "other-token",
+				expires_in: Some(3600),
+			},
+		],
+		expected_tokens: vec!["token-a", "token-b", "token-a", "token-b"],
 		expected_calls: 2,
 	}
 }
