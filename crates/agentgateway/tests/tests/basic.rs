@@ -520,6 +520,49 @@ async fn debug_trace_only_captures_one_request_on_keepalive_connection() {
 }
 
 #[tokio::test]
+async fn debug_trace_redacts_sensitive_request_headers() {
+	let (_mock, _bind, io) = basic_setup().await;
+	const PATH: &str = "/debug-trace-redacts-sensitive-request-headers";
+	const SECRET: &str = "debug-trace-secret-value";
+	let mut trace_rx = agentgateway::proxy::dtrace::track_expression(Some(
+		agentgateway::cel::Expression::new_strict(format!("request.path == '{PATH}'")).unwrap(),
+	));
+
+	let url = format!("http://lo{PATH}");
+	let bearer = format!("Bearer {SECRET}");
+	let res = send_request_headers(
+		io.clone(),
+		Method::GET,
+		&url,
+		&[("authorization", bearer.as_str()), ("x-visible", "shown")],
+	)
+	.await;
+	assert_eq!(res.status(), 200);
+	read_body_raw(res.into_body()).await;
+
+	let mut events = Vec::new();
+	while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), trace_rx.recv()).await {
+		events.push(serde_json::to_value(msg).unwrap())
+	}
+
+	let text = serde_json::to_string(&events).unwrap();
+	assert!(
+		!text.contains(SECRET),
+		"a sensitive header value reached the debug trace: {events:#?}"
+	);
+	let snapshots: Vec<_> = events
+		.iter()
+		.filter(|event| event["message"]["type"] == "requestSnapshot")
+		.collect();
+	assert!(!snapshots.is_empty(), "{events:#?}");
+	for snapshot in snapshots {
+		let headers = &snapshot["message"]["requestState"]["request"]["headers"];
+		assert_eq!(headers["authorization"], "<redacted>", "{snapshot:#?}");
+		assert_eq!(headers["x-visible"], "shown", "{snapshot:#?}");
+	}
+}
+
+#[tokio::test]
 async fn debug_trace_expression_watchers_match_first_request() {
 	let (_mock, _bind, io) = basic_setup().await;
 	const FIRST_PATH: &str = "/debug-trace-expression-watchers-first";

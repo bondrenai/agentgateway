@@ -389,6 +389,35 @@ mod headers {
 	}
 
 	#[test]
+	fn debug_snapshot_redacts_sensitive_headers() {
+		let mut req = ::http::Request::builder()
+			.method(::http::Method::POST)
+			.uri("http://example.com/v1/responses")
+			.header("authorization", "Bearer caller-secret-value")
+			.header("x-identity-token", "identity-token-value")
+			.header("x-visible", "shown")
+			.body(crate::http::Body::empty())
+			.unwrap();
+		crate::http::mark_sensitive_headers(
+			&mut req,
+			&[::http::HeaderName::from_static("x-identity-token")],
+		);
+		let snapshot = crate::cel::Executor::new_request(&req).debug_snapshot();
+		let text = snapshot.to_string();
+		assert!(!text.contains("caller-secret-value"), "{text}");
+		assert!(!text.contains("identity-token-value"), "{text}");
+		assert_eq!(
+			snapshot["request"]["headers"]["authorization"],
+			"<redacted>"
+		);
+		assert_eq!(
+			snapshot["request"]["headers"]["x-identity-token"],
+			"<redacted>"
+		);
+		assert_eq!(snapshot["request"]["headers"]["x-visible"], "shown");
+	}
+
+	#[test]
 	fn join() {
 		let req = request_with_header_modes();
 		assert_eq!(
