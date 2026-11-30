@@ -133,8 +133,10 @@ credentials.
 Whoever can reach such a route can present a token, so it needs the same proof
 of the caller as a file-sourced route: the token says which identity to
 exchange, not that the caller may use the route. Add the header to
-`config.sensitiveHeaders` so its value is redacted wherever a log or trace
-expression reads request headers.
+`config.sensitiveHeaders` so its value is shown as `<redacted>` in debug trace
+snapshots and by `request.headers.redacted()` in log expressions. An
+expression that reads the header directly (`request.headers["..."]`) still
+returns the value, so do not write one.
 
 ## Debug traces and logs
 
