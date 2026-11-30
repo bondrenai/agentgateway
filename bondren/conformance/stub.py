@@ -2,9 +2,9 @@
 """Stub provider upstream for the conformance kit.
 
 Answers the provider APIs the gateway calls (OpenAI Responses and embeddings, Anthropic Messages,
-Gemini's OpenAI-compatible chat completions, AWS STS and Bedrock Runtime Converse) with canned
-provider-native replies, and keeps every request it receives in memory so a check can assert what
-the gateway built.
+Gemini's OpenAI-compatible chat completions, the OpenAI and Anthropic workload identity token
+endpoints, AWS STS and Bedrock Runtime Converse) with canned provider-native replies, and keeps
+every request it receives in memory so a check can assert what the gateway built.
 
 run.py starts it in-process. `python3 stub.py [PORT]` runs it alone for manual poking.
 """
@@ -53,6 +53,16 @@ BEDROCK_USAGE = {
 
 STS = "/sts"
 BEDROCK = "/bedrock"
+
+# The workload identity token endpoints: where each lives, the field that carries the identity
+# token, and the grant the provider expects. OpenAI takes an RFC 8693 token exchange, Anthropic
+# an RFC 7523 JWT bearer assertion; both take JSON.
+OPENAI_TOKEN = "/openai-auth/oauth/token"
+ANTHROPIC_TOKEN = "/anthropic/v1/oauth/token"
+TOKEN_ENDPOINTS = {
+    OPENAI_TOKEN: ("subject_token", "urn:ietf:params:oauth:grant-type:token-exchange"),
+    ANTHROPIC_TOKEN: ("assertion", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+}
 
 
 def has_tool_result(req):
@@ -144,6 +154,16 @@ def bedrock_converse(req):
             "usage": BEDROCK_USAGE, "metrics": {"latencyMs": 12}}
 
 
+def identity_refusal(path, echo=""):
+    """A token endpoint's 401 body, for Stub.force. OpenAI answers with a JSON error and a code,
+    Anthropic with one generic body for every reason. These are stand-ins for those shapes, and
+    `echo` lets a check put the refused token in the body, as a provider's diagnostic might."""
+    if path == OPENAI_TOKEN:
+        return {"error": {"message": "The subject token was not accepted. " + echo,
+                          "type": "invalid_request_error", "code": "invalid_subject_token"}}
+    return {"type": "error", "error": {"type": "authentication_error", "message": "Authentication failed. " + echo}}
+
+
 STS_NAMESPACE = "https://sts.amazonaws.com/doc/2011-06-15/"
 
 
@@ -212,6 +232,23 @@ class Stub:
         # Every credential STS issued, for the life of the stub: the gateway caches them, so a
         # later check can meet a credential issued during an earlier one.
         self.issued = []
+        # Likewise every credential a workload identity token endpoint issued, with the identity
+        # token it was issued for.
+        self.minted = []
+        self.credential_lifetime = 600
+
+    def _mint(self, path, body):
+        """A workload identity exchange: issue a fresh credential for the identity token given."""
+        field, grant = TOKEN_ENDPOINTS[path]
+        if body.get("grant_type") != grant or not isinstance(body.get(field), str):
+            return 400, {"error": {"message": "conformance stub: not this endpoint's grant"}}
+        with self._lock:
+            credential = "stub-federated-credential-%04d-%s" % (len(self.minted) + 1, uuid.uuid4().hex)
+            self.minted.append({"path": path, "subject": body[field], "credential": credential})
+        reply = {"access_token": credential, "token_type": "Bearer", "expires_in": self.credential_lifetime}
+        if path == OPENAI_TOKEN:
+            reply["issued_token_type"] = "urn:ietf:params:oauth:token-type:access_token"
+        return 200, reply
 
     def _sts(self, form):
         """AssumeRole and AssumeRoleWithWebIdentity: issue a fresh temporary credential and keep
@@ -278,6 +315,9 @@ class Stub:
                     headers = {}
                 elif path in ROUTES and isinstance(body, dict):
                     status, headers, reply = 200, {}, ROUTES[path](body)
+                elif path in TOKEN_ENDPOINTS and isinstance(body, dict):
+                    status, reply = stub._mint(path, body)
+                    headers = {}
                 elif path.startswith(BEDROCK + "/model/") and path.endswith("/converse") and isinstance(body, dict):
                     status, headers, reply = 200, {}, bedrock_converse(body)
                 else:
@@ -311,6 +351,7 @@ class Stub:
         """Forget recorded requests and any pending forced reply."""
         with self._lock:
             self._requests, self._forced = [], []
+            self.credential_lifetime = 600
 
     def force(self, status, reply, headers=None, path="", action=None, times=1):
         """Answer the next request with this status and body instead of the canned reply: a JSON

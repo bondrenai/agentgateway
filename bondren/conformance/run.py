@@ -14,6 +14,7 @@ GEMINI_API_KEY_FILE. A key is held in this process only for the length of the ru
 as the request credential, and is removed from anything this script prints.
 """
 import argparse
+import base64
 import json
 import os
 import platform
@@ -53,10 +54,12 @@ RATES = {"input": "1", "output": "5", "cacheRead": "0.1", "cacheWrite": "1.25", 
 CATALOG = {"providers": {
     "openai": {"models": {
         "gpt-conformance": {"rates": RATES},
+        "gpt-keyless-conformance": {"rates": RATES},
         "text-embedding-conformance": {"rates": {"input": "1"}},
     }},
     "anthropic": {"models": {
         "claude-conformance": {"rates": RATES, "tags": ["adaptive_thinking"]},
+        "claude-keyless-conformance": {"rates": RATES, "tags": ["adaptive_thinking"]},
         "claude-conformance-cached": {"rates": RATES, "tags": ["adaptive_thinking"]},
         "claude-conformance-legacy": {"rates": RATES, "tags": ["legacy_thinking"]},
     }},
@@ -107,8 +110,50 @@ BEDROCK_ROUTES = {
 }
 BEDROCK_AWS_HOST = "bedrock-runtime.stub-region-1.amazonaws.com"
 
+# Keyless connections to OpenAI and Anthropic. The product signs a short-lived identity token for
+# the workspace and sends it with each request in a header of its own; the workspace's route
+# exchanges it at the provider's token endpoint, with the workspace's provider IDs fixed in the
+# route, for the credential the model call carries. Workspace B has entered workspace A's
+# provider IDs, so the two routes differ in nothing but the workspace and the token it presents.
+# The models are served by these routes only, as in the product, where every route is matched.
+IDENTITY_HEADER = "x-bondren-identity-token"
+WORKSPACE_A, WORKSPACE_B = str(uuid.uuid4()), str(uuid.uuid4())
+KEYLESS = {
+    "openai": {
+        "route": "federated-openai", "model": "gpt-keyless-conformance", "base": "/openai/v1",
+        "upstream": "/openai/v1/responses", "endpoint": stubs.OPENAI_TOKEN, "grant": "tokenExchange",
+        "audience": "https://api.openai.com/v1",
+        "params": {"identity_provider_id": "idp_conformance", "service_account_id": "svc_conformance"}},
+    "anthropic": {
+        "route": "federated-anthropic", "model": "claude-keyless-conformance", "base": "/anthropic/v1",
+        "upstream": "/anthropic/v1/messages", "endpoint": stubs.ANTHROPIC_TOKEN, "grant": "jwtBearer",
+        "audience": "https://api.anthropic.com",
+        "params": {"federation_rule_id": "fdrl_conformance", "organization_id": "org-conformance",
+                   "workspace_id": "wrkspc_conformance"}},
+}
+IDENTITY_TOKENS = []
+
+
+def identity_token(workspace, provider, lifetime=600):
+    """An identity token as the product signs one: these claims and no jti. The signature is
+    random, so the token is unique and no provider would accept it."""
+    def part(value):
+        raw = value if isinstance(value, bytes) else json.dumps(value, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    now = int(time.time())
+    token = ".".join((part({"alg": "RS256", "kid": "conformance", "typ": "JWT"}), part({
+        "iss": "https://issuer.conformance.invalid/workload-identity/" + workspace,
+        "sub": "spiffe://issuer.conformance.invalid/workspace/%s/ai/%s" % (workspace, provider),
+        "aud": KEYLESS[provider]["audience"], "iat": now - 10, "exp": now + lifetime}), part(os.urandom(48))))
+    IDENTITY_TOKENS.append(token)
+    SECRETS.append(token)
+    return token
+
 CONFIG = """\
 config:
+  sensitiveHeaders:
+    - x-bondren-identity-token
   modelCatalog:
     - file: /cfg/catalog.json
   database:
@@ -183,7 +228,7 @@ llm:
         - headers:
             - name: x-bondren-route
               value: {{ exact: live }}
-{bedrock}frontendPolicies:
+{keyless}{bedrock}frontendPolicies:
   accessLog:
     database:
       add:
@@ -222,6 +267,62 @@ def bedrock_config(stub):
                 headers="\n".join('            - name: %s\n              value: { exact: "%s" }' % h for h in headers),
                 role="\n".join('            %s: "%s"' % (key, route[key])
                                for key in ("roleArn", "externalId", "sessionName") if key in route)))
+    return "".join(entries)
+
+
+KEYLESS_ENTRY = """\
+    - name: "{model}"
+      provider: {provider}
+      requestTransformation: *stripInternalHeaders
+      params: {{ baseUrl: "{stub}{base}" }}
+{caching}      matches:
+        - headers:
+{headers}
+      auth:
+        oauthTokenExchange:
+          host: "{host}"
+          path: "{path}"
+          grantType: {grant}
+          requestEncoding: json
+{subject}
+          additionalParams:
+{params}
+"""
+# The subject of the exchange: the token the request carries, treated as the deployment's
+# identity, or the token file an operator-assigned identity mounts.
+REQUEST_IDENTITY = """\
+          deploymentIdentity: true
+          subjectToken:
+            source:
+              header: {{ name: %s }}
+            tokenType: urn:ietf:params:oauth:token-type:jwt""" % IDENTITY_HEADER
+FILE_IDENTITY = """\
+          subjectTokenFile: /cfg/identity-{provider}.jwt
+          subjectToken:
+            tokenType: urn:ietf:params:oauth:token-type:jwt"""
+
+
+def keyless_config(stub):
+    """The keyless routes, in the shape the product writes: one per provider for each workspace,
+    one per provider for an operator-assigned identity read from a file, and one whose token
+    endpoint is not listening."""
+    host = stub.split("://", 1)[1]
+    entries = []
+    for provider, config in KEYLESS.items():
+        routes = [(config["route"], workspace, host, REQUEST_IDENTITY) for workspace in (WORKSPACE_A, WORKSPACE_B)]
+        routes.append(("operator-" + provider, None, host, FILE_IDENTITY))
+        routes.append((config["route"] + "-unreachable", None, "127.0.0.1:9", REQUEST_IDENTITY))
+        for route, workspace, token_host, subject in routes:
+            headers = [("x-bondren-route", route), ("x-bondren-mode", "byo"), ("authorization", "Bearer " + GATEWAY_SECRET)]
+            if workspace:
+                headers.insert(1, ("x-bondren-tenant", workspace))
+            entries.append(KEYLESS_ENTRY.format(
+                model=config["model"], provider=provider, stub=stub, base=config["base"],
+                caching="      promptCaching: {}\n" if provider == "anthropic" else "",
+                headers="\n".join('            - name: %s\n              value: { exact: "%s" }' % h for h in headers),
+                host=token_host, path=config["endpoint"], grant=config["grant"],
+                subject=subject.format(provider=provider),
+                params="\n".join("            %s: '\"%s\"'" % item for item in config["params"].items())))
     return "".join(entries)
 
 
@@ -313,6 +414,11 @@ class Lab:
         self.stub = stubs.Stub()
         self.tmp = None
         self.ports = {}
+        # How many calls each tenant has made, to find the row of a call on a route that is
+        # matched on its tenant and so cannot have a tenant of its own.
+        self.sequence = {}
+        # The identity an operator-assigned route reads from a file, per provider.
+        self.operator_tokens = {provider: identity_token("operator", provider, 3600) for provider in KEYLESS}
 
     def __enter__(self):
         # Containers reach the host's loopback on Docker Desktop, the bridge address on Linux.
@@ -320,9 +426,11 @@ class Lab:
         self.tmp = tempfile.TemporaryDirectory(prefix="agw-conformance-")
         os.chmod(self.tmp.name, 0o755)
         stub = "http://host.docker.internal:%d" % stub_port
-        config = CONFIG.format(postgres=self.postgres, stub=stub, bedrock=bedrock_config(stub))
-        for name, content in (("config.yaml", config), ("catalog.json", json.dumps(CATALOG)),
-                              ("web-identity-token", WEB_IDENTITY_TOKEN)):
+        config = CONFIG.format(postgres=self.postgres, stub=stub, bedrock=bedrock_config(stub),
+                               keyless=keyless_config(stub))
+        files = [("config.yaml", config), ("catalog.json", json.dumps(CATALOG)), ("web-identity-token", WEB_IDENTITY_TOKEN)]
+        files += [("identity-%s.jwt" % provider, token) for provider, token in self.operator_tokens.items()]
+        for name, content in files:
             path = os.path.join(self.tmp.name, name)
             with open(path, "w") as f:
                 f.write(content)
@@ -390,22 +498,41 @@ class Lab:
         """Everything the gateways have written to stdout and stderr."""
         return "\n".join(docker("logs", name, check=False) for name in (self.gateway, self.web_identity_gateway) if name)
 
-    def call(self, body, key, route="stub", path="/v1/responses", purpose="assist", tenant=None, gateway=None):
+    def reload(self):
+        """Have the gateways load their configuration again, unchanged in substance, and wait
+        until each has."""
+        gateways = [name for name in (self.gateway, self.web_identity_gateway) if name]
+
+        def loads(name):
+            return docker("logs", name, check=False).count("loaded config from")
+
+        before = {name: loads(name) for name in gateways}
+        with open(os.path.join(self.tmp.name, "config.yaml"), "a") as f:
+            f.write("# reloaded %s\n" % uuid.uuid4().hex)
+        self._wait("configuration reload", lambda: all(loads(name) > before[name] for name in gateways), seconds=30)
+        # The line is logged just before the new routes replace the old ones.
+        time.sleep(0.5)
+
+    def call(self, body, key, route="stub", path="/v1/responses", purpose="assist", tenant=None, gateway=None,
+             headers=None):
         """One product request: the caller's provider key as the bearer credential, plus the
         attribution headers the product sets. Each call gets its own synthetic tenant unless the
         route is matched on one."""
         tenant = tenant or str(uuid.uuid4())
+        self.sequence[tenant] = self.sequence.get(tenant, 0) + 1
         request = urllib.request.Request(
             "http://127.0.0.1:%d%s" % (self.ports[gateway or self.gateway], path), method="POST",
             data=json.dumps(body, separators=(",", ":")).encode(),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + key,
-                     "x-bondren-tenant": tenant, "x-bondren-purpose": purpose,
-                     "x-bondren-feature": "conformance", "x-bondren-mode": "byo", "x-bondren-route": route})
+            headers=dict({"Content-Type": "application/json", "Authorization": "Bearer " + key,
+                          "x-bondren-tenant": tenant, "x-bondren-purpose": purpose,
+                          "x-bondren-feature": "conformance", "x-bondren-mode": "byo", "x-bondren-route": route},
+                         **(headers or {})))
         try:
             with urllib.request.urlopen(request, timeout=300) as response:
                 reply = Reply(response.status, dict(response.headers), response.read(), tenant)
         except urllib.error.HTTPError as err:
             reply = Reply(err.code, dict(err.headers), err.read(), tenant)
+        reply.sequence = self.sequence[tenant]
         if self.record:
             self.calls += 1
             name = "%s-%02d.response.json" % (self.check, self.calls)
@@ -417,9 +544,11 @@ class Lab:
         return docker("exec", self.postgres, "psql", "-U", "agw", "-d", "agw", "-tAc", statement)
 
     def row(self, reply):
-        """The request_logs row the gateway wrote for a call. Rows are written after the reply."""
+        """The request_logs row the gateway wrote for a call. Rows are written after the reply.
+        Calls are made one at a time, so a tenant's rows are in the order of its calls."""
         statement = ("SELECT row_to_json(t) FROM (SELECT %s FROM request_logs WHERE agentgateway_user = '%s' "
-                     "ORDER BY completed_at DESC LIMIT 1) t" % (ROW_COLUMNS, uuid.UUID(reply.tenant)))
+                     "ORDER BY started_at OFFSET %d LIMIT 1) t"
+                     % (ROW_COLUMNS, uuid.UUID(reply.tenant), reply.sequence - 1))
         deadline = time.time() + 15
         while time.time() < deadline:
             out = self.sql(statement)
@@ -1232,6 +1361,264 @@ def bedrock_credentials_are_not_recorded(lab):
     for table in ("request_logs", "request_log_payloads"):
         same(lab.sql("SELECT count(*) FROM %s t WHERE to_jsonb(t)::text ~ '%s'" % (table, pattern)), "0",
              table + " rows containing a credential")
+
+
+# ---- keyless connections: an identity token exchanged at the provider's token endpoint ----
+
+KEYLESS_ROW = {"openai": ("openai", OPENAI_TOKENS, OPENAI_COST), "anthropic": ("anthropic", ANTHROPIC_TOKENS, ANTHROPIC_COST)}
+REFUSED = "backend authentication failed"
+
+
+def keyless_call(lab, provider, token, workspace=WORKSPACE_A, route=None):
+    """One product request on a keyless route: the gateway caller secret as the bearer credential
+    and, in its own header, the workspace's identity token when there is one."""
+    config = KEYLESS[provider]
+    headers = {} if token is None else {IDENTITY_HEADER: token}
+    return lab.call(fixture("text", config["model"]), GATEWAY_SECRET, route=route or config["route"],
+                    tenant=workspace, headers=headers)
+
+
+def keyless_requests(lab):
+    """What reached the provider since the last look. Nothing of the caller's may be in it."""
+    requests = lab.stub.take()
+    for r in requests:
+        same(sorted(k for k in r["headers"] if k.startswith("x-bondren-")), [], "internal x-bondren-* headers sent to the provider")
+        expect(GATEWAY_SECRET not in json.dumps(r["headers"]) + r["raw"].decode("utf-8", "replace"),
+               "the gateway caller secret was sent to the provider on %s" % r["path"])
+    return requests
+
+
+def keyless_upstream(lab, provider, token, exchanged):
+    """The credential the model request carried for one keyless call, once it is shown where it
+    came from: a token exchange first when `exchanged` and none otherwise, the provider IDs of
+    the route and nothing else in that exchange, and a credential issued for exactly the identity
+    token this request presented."""
+    config = KEYLESS[provider]
+    requests = keyless_requests(lab)
+    same([r["path"] for r in requests], [config["endpoint"]] * exchanged + [config["upstream"]],
+         "requests that reached the provider")
+    if exchanged:
+        field, grant = stubs.TOKEN_ENDPOINTS[config["endpoint"]]
+        expected = dict(config["params"], grant_type=grant, **{field: token})
+        if provider == "openai":
+            expected["subject_token_type"] = "urn:ietf:params:oauth:token-type:jwt"
+        same(requests[0]["body"], expected, "token request")
+        expect("authorization" not in requests[0]["headers"], "the token request carries an Authorization header")
+    model = requests[-1]
+    expect(token not in json.dumps(model["headers"]) + model["raw"].decode("utf-8", "replace"),
+           "the identity token was sent to the model API")
+    issued = next((m for m in lab.stub.minted if model["headers"].get("authorization") == "Bearer " + m["credential"]), None)
+    expect(issued, "the model request does not carry a credential the token endpoint issued: %r"
+           % model["headers"].get("authorization", "")[:40])
+    same([issued["path"], issued["subject"] == token], [config["endpoint"], True], "what the credential was issued for")
+    expect("x-api-key" not in model["headers"], "the credential was also sent as x-api-key")
+    return issued["credential"]
+
+
+def keyless_happy_path(lab, provider):
+    config = KEYLESS[provider]
+    token = identity_token(WORKSPACE_A, provider)
+    reply = keyless_call(lab, provider, token)
+    credential = keyless_upstream(lab, provider, token, exchanged=True)
+    same(reply.parsed()["text"], stubs.TEXT_MARKER, "reply text")
+    name, tokens, cost = KEYLESS_ROW[provider]
+    check_row(lab, reply, name, config["model"], tokens, cost, route=config["route"])
+    # The credential is kept while the same token is presented: no second exchange.
+    keyless_call(lab, provider, token).parsed()
+    same(keyless_upstream(lab, provider, token, exchanged=False), credential, "credential for an unchanged token")
+    # The route needs the caller secret and the workspace as well as a token.
+    for reply in (lab.call(fixture("text", config["model"]), "not-the-gateway-secret", route=config["route"],
+                           tenant=WORKSPACE_A, headers={IDENTITY_HEADER: token}),
+                  lab.call(fixture("text", config["model"]), GATEWAY_SECRET, route=config["route"],
+                           headers={IDENTITY_HEADER: token})):
+        same([reply.status, reply.error()["code"]], [404, "model_not_found"], "reply to a request the route does not match")
+    same([r["path"] for r in keyless_requests(lab)], [], "upstream requests for unmatched callers")
+
+
+@stub_check
+def keyless_openai_exchanges_the_request_token(lab):
+    keyless_happy_path(lab, "openai")
+
+
+@stub_check
+def keyless_anthropic_exchanges_the_request_token(lab):
+    keyless_happy_path(lab, "anthropic")
+
+
+@stub_check
+def keyless_credential_follows_the_token(lab):
+    """A credential is only ever attached to a request that presents the token it was issued
+    for. Two tokens on one route never share one, and neither do two workspaces whose routes are
+    alike in everything but the workspace, even when both present the same token."""
+    for provider in KEYLESS:
+        first, second = identity_token(WORKSPACE_A, provider), identity_token(WORKSPACE_A, provider)
+        other = identity_token(WORKSPACE_B, provider)
+        steps = (
+            (first, WORKSPACE_A, True), (second, WORKSPACE_A, True),
+            (first, WORKSPACE_A, False), (second, WORKSPACE_A, False),
+            (other, WORKSPACE_B, True), (other, WORKSPACE_B, False),
+            # Each route has its own cache: a token another route exchanged is exchanged again.
+            (first, WORKSPACE_B, True), (first, WORKSPACE_A, False),
+        )
+        credentials = {}
+        for token, workspace, exchanged in steps:
+            keyless_call(lab, provider, token, workspace).parsed()
+            credential = keyless_upstream(lab, provider, token, exchanged)
+            if not exchanged:
+                same(credential, credentials[token, workspace], "credential kept for the token on this route")
+            credentials[token, workspace] = credential
+        same(len(set(credentials.values())), len(credentials), "distinct credentials, one per token and route")
+
+
+@stub_check
+def keyless_refused_identity_is_a_refused_credential(lab):
+    """When the provider refuses the workspace's identity the caller gets the gateway's 401.
+    Nothing of the provider's reply is passed on, the refusal is not remembered, and a token
+    that was accepted keeps its credential."""
+    for provider, config in KEYLESS.items():
+        accepted = identity_token(WORKSPACE_A, provider)
+        keyless_call(lab, provider, accepted).parsed()
+        credential = keyless_upstream(lab, provider, accepted, exchanged=True)
+        for status, reason in ((401, "401 Unauthorized"), (400, "400 Bad Request"), (403, "403 Forbidden")):
+            refused = identity_token(WORKSPACE_A, provider)
+            lab.stub.force(status, stubs.identity_refusal(config["endpoint"], echo=refused), path=config["endpoint"])
+            reply = keyless_call(lab, provider, refused)
+            same([r["path"] for r in keyless_requests(lab)], [config["endpoint"]], "requests that reached the provider")
+            same([reply.status, reply.raw.decode()], [401, REFUSED], "reply to an identity refused with %d" % status)
+            row = lab.row(reply)
+            same([row["http_status"], row["error"]],
+                 [401, REFUSED + ": token exchange rejected the deployment identity with status " + reason],
+                 "request_logs row for a refused identity")
+            # Presented again, the same token is exchanged again: this time the provider accepts it.
+            keyless_call(lab, provider, refused).parsed()
+            keyless_upstream(lab, provider, refused, exchanged=True)
+            keyless_call(lab, provider, accepted).parsed()
+            same(keyless_upstream(lab, provider, accepted, exchanged=False), credential,
+                 "credential of the token accepted before the refusal")
+
+
+@stub_check
+def keyless_provider_faults_are_not_refusals(lab):
+    """A token endpoint that fails, throttles, answers without a usable expiry or cannot be
+    reached is a gateway-side failure. It must not read as the workspace's identity refused."""
+    for provider, config in KEYLESS.items():
+        token = identity_token(WORKSPACE_A, provider)
+        faults = (
+            (500, {"error": {"message": "internal error"}}),
+            (503, {"error": {"message": "unavailable"}}),
+            (429, {"error": {"message": "slow down"}}),
+            (200, {"access_token": "credential-without-an-expiry", "token_type": "Bearer"}),
+        )
+        for status, body in faults:
+            lab.stub.force(status, body, path=config["endpoint"])
+            reply = keyless_call(lab, provider, token)
+            same([r["path"] for r in keyless_requests(lab)], [config["endpoint"]], "requests that reached the provider")
+            same([reply.status, reply.raw.decode()], [502, REFUSED], "reply when the token endpoint answers %d" % status)
+        # A fault is not remembered either.
+        keyless_call(lab, provider, token).parsed()
+        keyless_upstream(lab, provider, token, exchanged=True)
+        reply = keyless_call(lab, provider, identity_token(WORKSPACE_A, provider), workspace=None,
+                             route=config["route"] + "-unreachable")
+        same([r["path"] for r in keyless_requests(lab)], [], "requests that reached the provider")
+        same([reply.status, reply.raw.decode()], [502, REFUSED], "reply when the token endpoint cannot be reached")
+
+
+@stub_check
+def keyless_request_without_a_usable_token_is_a_bad_request(lab):
+    """A keyless route serves nothing without a token the workspace's caller attached: not from
+    the caller secret alone, and not from a credential it holds for an earlier token. The 400
+    says the request was at fault, where a 401 says the provider refused."""
+    for provider in KEYLESS:
+        token = identity_token(WORKSPACE_A, provider)
+        keyless_call(lab, provider, token).parsed()
+        keyless_upstream(lab, provider, token, exchanged=True)
+        unusable = (
+            ("no header", None), ("an empty header", ""), ("not a JWT", "identity-" + uuid.uuid4().hex),
+            ("an expired token", identity_token(WORKSPACE_A, provider, lifetime=-60)),
+        )
+        for case, value in unusable:
+            reply = keyless_call(lab, provider, value)
+            same([r["path"] for r in keyless_requests(lab)], [], "requests that reached the provider with " + case)
+            same([reply.status, reply.raw.decode()], [400, "invalid request"], "reply with " + case)
+
+
+@stub_check
+def keyless_short_lived_credential_is_not_kept(lab):
+    """The credential's own lifetime is honoured: one that expires within seconds serves the
+    request it was issued for and is not kept for the next."""
+    for provider in KEYLESS:
+        token = identity_token(WORKSPACE_A, provider)
+        lab.stub.credential_lifetime = 10
+        credentials = set()
+        for _ in range(2):
+            keyless_call(lab, provider, token).parsed()
+            credentials.add(keyless_upstream(lab, provider, token, exchanged=True))
+        same(len(credentials), 2, "credentials for two requests with a short-lived credential")
+
+
+@stub_check
+def operator_identity_file_is_exchanged(lab):
+    """An operator-assigned identity: the token comes from a file the gateway mounts, and gets
+    the same handling."""
+    for provider, config in KEYLESS.items():
+        token, route = lab.operator_tokens[provider], "operator-" + provider
+
+        def call():
+            return lab.call(fixture("text", config["model"]), GATEWAY_SECRET, route=route)
+
+        for status, expected in ((401, 401), (429, 502)):
+            lab.stub.force(status, stubs.identity_refusal(config["endpoint"], echo=token), path=config["endpoint"])
+            reply = call()
+            same([r["path"] for r in keyless_requests(lab)], [config["endpoint"]], "requests that reached the provider")
+            same([reply.status, reply.raw.decode()], [expected, REFUSED], "reply when the token endpoint answers %d" % status)
+        call().parsed()
+        credential = keyless_upstream(lab, provider, token, exchanged=True)
+        call().parsed()
+        same(keyless_upstream(lab, provider, token, exchanged=False), credential, "credential for an unchanged token file")
+
+
+@stub_check
+def keyless_reload_costs_one_exchange(lab):
+    """A configuration reload empties every route's credential cache. With a token that can be
+    presented again that costs one exchange, and nothing else: the next request is served."""
+    tokens = {provider: identity_token(WORKSPACE_A, provider) for provider in KEYLESS}
+    for exchanged in (True, False):
+        for provider, token in tokens.items():
+            keyless_call(lab, provider, token).parsed()
+            keyless_upstream(lab, provider, token, exchanged)
+    lab.reload()
+    for exchanged in (True, False):
+        for provider, token in tokens.items():
+            keyless_call(lab, provider, token).parsed()
+            keyless_upstream(lab, provider, token, exchanged)
+
+
+@stub_check
+def keyless_tokens_are_not_recorded(lab):
+    """No identity token, accepted, refused or unusable, and no credential issued for one reaches
+    the log store or the gateways' output."""
+    for provider, config in KEYLESS.items():
+        token = identity_token(WORKSPACE_A, provider)
+        reply = keyless_call(lab, provider, token)
+        same([lab.row(reply)[column] for column in ("http_status", "error", "has_payload")], [200, None, False],
+             "request_logs row")
+        refused = identity_token(WORKSPACE_A, provider)
+        lab.stub.force(401, stubs.identity_refusal(config["endpoint"], echo=refused), path=config["endpoint"])
+        same(keyless_call(lab, provider, refused).status, 401, "status for a refused identity")
+        same(keyless_call(lab, provider, identity_token(WORKSPACE_A, provider, lifetime=-60)).status, 400,
+             "status for an expired token")
+    lab.stub.take()
+
+    credentials = [m["credential"] for m in lab.stub.minted]
+    expect(len(credentials) >= 2 and len(IDENTITY_TOKENS) >= 8, "fewer tokens and credentials than the calls above make")
+    output = lab.output()
+    for marker in IDENTITY_TOKENS + credentials:
+        expect(marker not in output, "an identity token or its credential appears in gateway output: %s..." % marker[-12:])
+    # A token's signature is unique to it and shorter than the token.
+    pattern = "|".join(re.escape(marker.rsplit(".", 1)[-1]) for marker in IDENTITY_TOKENS + credentials)
+    for table in ("request_logs", "request_log_payloads"):
+        same(lab.sql("SELECT count(*) FROM %s t WHERE to_jsonb(t)::text ~ '%s'" % (table, pattern)), "0",
+             table + " rows containing an identity token or its credential")
 
 
 @stub_check

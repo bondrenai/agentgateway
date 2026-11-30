@@ -13,8 +13,9 @@ python3 bondren/conformance/run.py <image>
 ```
 
 Starts the image and a Postgres for its request log in Docker, with `stub.py` standing in for
-OpenAI, Anthropic, Gemini, AWS STS and Bedrock Runtime. No provider is contacted and no real key
-is involved. It takes about ten seconds. The exit status is non-zero if any check fails.
+OpenAI, Anthropic, Gemini, the OpenAI and Anthropic workload identity token endpoints, AWS STS
+and Bedrock Runtime. No provider is contacted and no real key is involved. It takes about ten
+seconds. The exit status is non-zero if any check fails.
 
 For each provider entry it sends the request shapes the product sends (`fixtures/`, mirrored from
 the product's `internal/inferencewire/wire.go`) and asserts:
@@ -56,6 +57,33 @@ The gateway finds STS through the AWS SDK, so the kit points it at the stub with
 `AWS_ENDPOINT_URL_STS`; Bedrock is redirected per route with `params.baseUrl`. The gateway's own
 credential is a static key in one container and, as in production, a web identity token file in a
 second one (`AWS_WEB_IDENTITY_TOKEN_FILE`, exchanged at the stub).
+
+For a keyless connection to OpenAI or Anthropic, where the product sends the workspace's
+identity token in `x-bondren-identity-token` and the workspace's route exchanges it at the
+provider's token endpoint (`auth.oauthTokenExchange` with `deploymentIdentity: true`), it
+asserts:
+
+- the route as the product writes it, for both providers' exchanges: the token request carries
+  the request's token and the route's provider IDs and nothing of the caller's, and the model
+  request carries the credential issued for that token, with the token header removed;
+- that a credential is only ever attached to a request presenting the token it was issued for:
+  not to another token on the same route, and not on another workspace's route whose provider
+  IDs are the same, even for the same token;
+- that the provider refusing the identity (400, 401, 403) is the gateway's 401, that the
+  provider's reply is not passed on, that a refusal is not remembered, and that it leaves the
+  credentials of accepted tokens alone;
+- that a token endpoint that fails, throttles, answers without an expiry or cannot be reached is
+  a 502;
+- that a request with no token, an empty one, one that is not a JWT or an expired one is a 400
+  and reaches no provider, even while the route holds a credential for an earlier token;
+- that a credential's own short lifetime is honoured, and that a configuration reload costs
+  one more exchange of the same token and nothing else;
+- that no identity token or credential issued for one is written to the log store or the
+  gateways' output;
+- the same exchange for an operator-assigned identity that the gateway reads from a file.
+
+The stub's token endpoints accept any token and do not check its signature. Its refusal bodies
+stand in for the providers' own; the gateway never reads or relays them.
 
 A `GAP` line is a known upstream limitation that the fork does not change. It is reported, not
 failed, and the check will start passing by itself if upstream fixes it. Today there are three.
