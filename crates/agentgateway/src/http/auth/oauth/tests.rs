@@ -3205,7 +3205,7 @@ async fn deployment_identity_cache_is_keyed_on_the_exact_subject_token() {
 
 	// The key is the token's bytes, not its claims: the same claims under another
 	// signature are another token, and are exchanged.
-	let resigned = identity_jwt("workspace-alpha", 600, "another-signature");
+	let resigned = identity_jwt("workspace-alpha", 600, "another-sig");
 	exchange_identity(&backend_auth, Some(&resigned))
 		.await
 		.unwrap();
