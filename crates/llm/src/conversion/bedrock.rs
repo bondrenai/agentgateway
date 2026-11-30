@@ -32,6 +32,7 @@ fn reasoning_fields(
 	effort: Option<serde_json::Value>,
 	anthropic_effort: Option<messages::typed::ThinkingEffort>,
 	max_tokens: usize,
+	forced_tool_use: bool,
 ) -> Result<(Option<serde_json::Value>, bool), AIError> {
 	let target_model = model.to_ascii_lowercase();
 	let fields = if target_model.contains("gpt-oss") || target_model.contains("deepseek") {
@@ -59,6 +60,7 @@ fn reasoning_fields(
 			explicit_budget,
 			anthropic_effort,
 			max_tokens,
+			forced_tool_use,
 		));
 	};
 	Ok((fields, false))
@@ -70,6 +72,7 @@ fn anthropic_reasoning_fields(
 	explicit_budget: Option<u64>,
 	effort: Option<messages::typed::ThinkingEffort>,
 	max_tokens: usize,
+	forced_tool_use: bool,
 ) -> (Option<serde_json::Value>, bool) {
 	let capabilities = crate::model_catalog::anthropic_thinking_capabilities(model, catalog);
 	let budget_tokens = if explicit_budget.is_some() && capabilities.legacy {
@@ -85,11 +88,15 @@ fn anthropic_reasoning_fields(
 	} else {
 		explicit_budget.or_else(|| effort.map(crate::types::thinking_budget_for_anthropic_effort))
 	};
-	// Bedrock rejects a budget that is not below max_tokens. One that cannot fit leaves thinking
-	// off, as in the Anthropic conversions.
-	let budget_tokens = budget_tokens.and_then(|budget_tokens| {
-		super::messages::cap_thinking_budget_to_max_tokens(budget_tokens, max_tokens)
-	});
+	// Bedrock rejects a thinking budget next to a tool choice that forces tool use. The tool call
+	// was asked for outright, so thinking gives way. Adaptive thinking is accepted with one.
+	// Bedrock also rejects a budget that is not below max_tokens. One that cannot fit leaves
+	// thinking off, as in the Anthropic conversions.
+	let budget_tokens = budget_tokens
+		.filter(|_| !forced_tool_use)
+		.and_then(|budget_tokens| {
+			super::messages::cap_thinking_budget_to_max_tokens(budget_tokens, max_tokens)
+		});
 	(
 		budget_tokens.map(|budget_tokens| {
 			serde_json::json!({
@@ -97,6 +104,14 @@ fn anthropic_reasoning_fields(
 			})
 		}),
 		budget_tokens.is_some(),
+	)
+}
+
+/// Whether the tool choice makes the model call a tool, rather than leaving it the decision.
+fn forces_tool_use(tool_config: Option<&bedrock::ToolConfiguration>) -> bool {
+	matches!(
+		tool_config.and_then(|config| config.tool_choice.as_ref()),
+		Some(bedrock::ToolChoice::Any {} | bedrock::ToolChoice::Tool { .. })
 	)
 }
 
@@ -1159,6 +1174,7 @@ pub mod from_completions {
 				.map(|effort| serde_json::json!(effort)),
 			effort,
 			inference_config.max_tokens,
+			super::forces_tool_use(tool_config.as_ref()),
 		)?;
 		// Anthropic manual thinking is incompatible with custom sampling parameters.
 		if !manual_thinking && let Some(top_k) = top_k {
@@ -3221,6 +3237,11 @@ pub mod from_responses {
 				ReasoningEffort::Max => Some(ThinkingEffort::Max),
 			}
 		});
+		let tool_config = if !tools.is_empty() {
+			Some(bedrock::ToolConfiguration { tools, tool_choice })
+		} else {
+			None
+		};
 		let (additional_model_request_fields, _) = super::reasoning_fields(
 			&model_id,
 			catalog,
@@ -3232,13 +3253,8 @@ pub mod from_responses {
 				.map(|effort| serde_json::json!(effort)),
 			effort,
 			inference_config.max_tokens,
+			super::forces_tool_use(tool_config.as_ref()),
 		)?;
-
-		let tool_config = if !tools.is_empty() {
-			Some(bedrock::ToolConfiguration { tools, tool_choice })
-		} else {
-			None
-		};
 
 		let guardrail_config = if let (Some(identifier), Some(version)) =
 			(&provider.guardrail_identifier, &provider.guardrail_version)
