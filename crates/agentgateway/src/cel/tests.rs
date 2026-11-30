@@ -418,6 +418,40 @@ mod headers {
 	}
 
 	#[test]
+	fn debug_snapshot_redacts_sensitive_connect_headers() {
+		let mut connect = ::http::Request::builder()
+			.method(::http::Method::CONNECT)
+			.uri("http://example.com:443")
+			.header("proxy-authorization", "Basic tunnel-secret-value")
+			.header("x-visible", "shown")
+			.body(crate::http::Body::empty())
+			.unwrap();
+		crate::http::mark_sensitive_headers(&mut connect, &[]);
+		let mut req = ::http::Request::builder()
+			.method(::http::Method::POST)
+			.uri("http://example.com/v1/responses")
+			.body(crate::http::Body::empty())
+			.unwrap();
+		req.extensions_mut().insert(crate::cel::SourceContext {
+			address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+			port: 1234,
+			raw_address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+			raw_port: 1234,
+			tls: None,
+			unverified_workload: None,
+			connect_headers: connect.headers().clone(),
+		});
+		let snapshot = crate::cel::Executor::new_request(&req).debug_snapshot();
+		let text = snapshot.to_string();
+		assert!(!text.contains("tunnel-secret-value"), "{text}");
+		assert_eq!(
+			snapshot["source"]["connectHeaders"]["proxy-authorization"],
+			"<redacted>"
+		);
+		assert_eq!(snapshot["source"]["connectHeaders"]["x-visible"], "shown");
+	}
+
+	#[test]
 	fn join() {
 		let req = request_with_header_modes();
 		assert_eq!(

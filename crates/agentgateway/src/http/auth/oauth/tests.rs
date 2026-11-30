@@ -3380,6 +3380,10 @@ async fn deployment_identity_without_a_usable_token_is_an_invalid_request() {
 		),
 		("two segments", Some(unsigned.to_string())),
 		("four segments", Some(format!("{unsigned}.sig.sig"))),
+		(
+			"signature of a length base64url cannot have",
+			Some(format!("{unsigned}.a")),
+		),
 		("missing", None),
 		("empty", Some(String::new())),
 		("blank", Some("   ".to_string())),

@@ -526,6 +526,13 @@ impl ExecutorResolver<'_> {
 				response.headers.as_ref(),
 			);
 		}
+		// The headers of a terminated CONNECT tunnel are marked sensitive when it is accepted.
+		if let Some(source) = self.executor.source.deref() {
+			redact_sensitive_headers(
+				v.pointer_mut("/source/connectHeaders"),
+				&source.connect_headers,
+			);
+		}
 		v
 	}
 }

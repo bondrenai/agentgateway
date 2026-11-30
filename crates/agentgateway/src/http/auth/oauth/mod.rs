@@ -1016,7 +1016,9 @@ fn is_compact_jws(token: &str) -> bool {
 	let mut segments = 0;
 	token.split('.').all(|segment| {
 		segments += 1;
+		// Unpadded base64url never has a length of 1 modulo 4.
 		!segment.is_empty()
+			&& segment.len() % 4 != 1
 			&& segment
 				.bytes()
 				.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
