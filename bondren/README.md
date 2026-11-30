@@ -54,8 +54,9 @@ A Bedrock route assumes a role in the customer's account (`auth.aws.assumeRole`)
 refuses that role with `AccessDenied` or `ValidationError` (a deleted role, a trust policy or
 external ID that no longer admits the gateway, an ARN STS does not accept) the gateway answers
 401 instead of 502. STS throttling, STS faults and timeouts stay 502, and so does any failure of
-the gateway's own credentials, so a deployment fault never reads as a customer's credential being
-refused. A refusal is not remembered: each request asks STS again.
+the gateway's own credentials. One deployment fault cannot be told apart: if the gateway's own
+role is not allowed to call `sts:AssumeRole`, STS answers the same `AccessDenied` and every such
+route returns 401. A refusal is not remembered: each request asks STS again.
 
 What the conversion does not do: streaming (a streaming Responses request to an Anthropic
 provider is refused, as in upstream v1.7.0), custom and namespaced tools, and the hosted tools.
