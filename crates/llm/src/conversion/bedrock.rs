@@ -31,6 +31,7 @@ fn reasoning_fields(
 	explicit_budget: Option<u64>,
 	effort: Option<serde_json::Value>,
 	anthropic_effort: Option<messages::typed::ThinkingEffort>,
+	max_tokens: usize,
 ) -> Result<(Option<serde_json::Value>, bool), AIError> {
 	let target_model = model.to_ascii_lowercase();
 	let fields = if target_model.contains("gpt-oss") || target_model.contains("deepseek") {
@@ -57,6 +58,7 @@ fn reasoning_fields(
 			catalog,
 			explicit_budget,
 			anthropic_effort,
+			max_tokens,
 		));
 	};
 	Ok((fields, false))
@@ -67,19 +69,12 @@ fn anthropic_reasoning_fields(
 	catalog: crate::model_catalog::Catalog<'_>,
 	explicit_budget: Option<u64>,
 	effort: Option<messages::typed::ThinkingEffort>,
+	max_tokens: usize,
 ) -> (Option<serde_json::Value>, bool) {
 	let capabilities = crate::model_catalog::anthropic_thinking_capabilities(model, catalog);
-	if let Some(budget_tokens) = explicit_budget
-		&& capabilities.legacy
-	{
-		return (
-			Some(serde_json::json!({
-				"thinking": { "type": "enabled", "budget_tokens": budget_tokens }
-			})),
-			true,
-		);
-	}
-	if (explicit_budget.is_some() || effort.is_some()) && capabilities.adaptive {
+	let budget_tokens = if explicit_budget.is_some() && capabilities.legacy {
+		explicit_budget
+	} else if (explicit_budget.is_some() || effort.is_some()) && capabilities.adaptive {
 		return (
 			Some(serde_json::json!({
 				"thinking": { "type": "adaptive" },
@@ -87,9 +82,14 @@ fn anthropic_reasoning_fields(
 			})),
 			false,
 		);
-	}
-	let budget_tokens =
-		explicit_budget.or_else(|| effort.map(crate::types::thinking_budget_for_anthropic_effort));
+	} else {
+		explicit_budget.or_else(|| effort.map(crate::types::thinking_budget_for_anthropic_effort))
+	};
+	// Bedrock rejects a budget that is not below max_tokens. One that cannot fit leaves thinking
+	// off, as in the Anthropic conversions.
+	let budget_tokens = budget_tokens.and_then(|budget_tokens| {
+		super::messages::cap_thinking_budget_to_max_tokens(budget_tokens, max_tokens)
+	});
 	(
 		budget_tokens.map(|budget_tokens| {
 			serde_json::json!({
@@ -1158,6 +1158,7 @@ pub mod from_completions {
 				.as_ref()
 				.map(|effort| serde_json::json!(effort)),
 			effort,
+			inference_config.max_tokens,
 		)?;
 		// Anthropic manual thinking is incompatible with custom sampling parameters.
 		if !manual_thinking && let Some(top_k) = top_k {
@@ -3230,6 +3231,7 @@ pub mod from_responses {
 				.and_then(|r| r.effort.as_ref())
 				.map(|effort| serde_json::json!(effort)),
 			effort,
+			inference_config.max_tokens,
 		)?;
 
 		let tool_config = if !tools.is_empty() {

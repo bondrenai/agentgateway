@@ -953,7 +953,7 @@ fn test_completions_reasoning_effort_maps_to_enabled_thinking_budget() {
 		stream: None,
 		temperature: None,
 		top_p: None,
-		max_completion_tokens: Some(64),
+		max_completion_tokens: Some(16384),
 		stop: None,
 		tools: None,
 		tool_choice: None,
@@ -1030,7 +1030,7 @@ fn test_completions_explicit_thinking_budget_forces_enabled_thinking() {
 		stream: None,
 		temperature: None,
 		top_p: None,
-		max_completion_tokens: Some(64),
+		max_completion_tokens: Some(16384),
 		stop: None,
 		tools: None,
 		tool_choice: None,
@@ -1143,7 +1143,7 @@ fn test_responses_reasoning_effort_maps_to_enabled_thinking_budget() {
 
 	let req: types::responses::Request = serde_json::from_value(json!({
 		"model": "gpt-5",
-		"max_output_tokens": 64,
+		"max_output_tokens": 16384,
 		"input": "Classify the intent.",
 		"reasoning": {
 			"effort": "high"
@@ -1179,7 +1179,7 @@ fn test_responses_explicit_thinking_budget_forces_enabled_thinking() {
 
 	let req: types::responses::Request = serde_json::from_value(json!({
 		"model": "gpt-5",
-		"max_output_tokens": 64,
+		"max_output_tokens": 16384,
 		"input": "Classify the intent.",
 		"reasoning": {
 			"effort": "high"
@@ -1218,7 +1218,7 @@ fn test_responses_vendor_extension_thinking_budget_forces_enabled_thinking() {
 
 	let req: types::responses::Request = serde_json::from_value(json!({
 		"model": "gpt-5",
-		"max_output_tokens": 64,
+		"max_output_tokens": 16384,
 		"input": "Classify the intent.",
 		"vendor_extensions": {
 			"thinking_budget_tokens": 3072
@@ -1240,6 +1240,107 @@ fn test_responses_vendor_extension_thinking_budget_forces_enabled_thinking() {
 			}
 		})
 	);
+}
+
+// Bedrock rejects a thinking budget that is not below max_tokens, and one under 1024 tokens.
+#[test]
+fn test_thinking_budget_stays_below_max_tokens() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let enabled =
+		|budget_tokens: u64| json!({"thinking": {"type": "enabled", "budget_tokens": budget_tokens}});
+	// Effort high asks for 4096 tokens.
+	let cases = [
+		(Some(16000), enabled(4096)),
+		(Some(4097), enabled(4096)),
+		(Some(4096), enabled(4095)),
+		(Some(2048), enabled(2047)),
+		(Some(1025), enabled(1024)),
+		// No budget of at least 1024 tokens fits: thinking stays off.
+		(Some(1024), serde_json::Value::Null),
+		(Some(64), serde_json::Value::Null),
+		// The default max_tokens is 4096.
+		(None, enabled(4095)),
+	];
+	for (max_tokens, expected) in cases {
+		let mut responses = json!({
+			"model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+			"input": "Classify the intent.",
+			"reasoning": {"effort": "high"}
+		});
+		let mut completions = json!({
+			"model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+			"messages": [{"role": "user", "content": "Classify the intent."}],
+			"reasoning_effort": "high"
+		});
+		if let Some(max_tokens) = max_tokens {
+			responses["max_output_tokens"] = json!(max_tokens);
+			completions["max_completion_tokens"] = json!(max_tokens);
+		}
+
+		let req: types::responses::Request = serde_json::from_value(responses).unwrap();
+		let translated = super::from_responses::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["additionalModelRequestFields"], expected,
+			"responses, max_output_tokens {max_tokens:?}"
+		);
+
+		let req: types::completions::Request = serde_json::from_value(completions).unwrap();
+		let translated = super::from_completions::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["additionalModelRequestFields"], expected,
+			"completions, max_completion_tokens {max_tokens:?}"
+		);
+	}
+}
+
+#[test]
+fn test_explicit_thinking_budget_stays_below_max_tokens() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let model = "anthropic.claude-haiku-4-5-20251001-v1:0";
+	let catalog = crate::model_catalog::TestCatalog::new([(
+		model,
+		&[crate::model_catalog::tags::LEGACY_THINKING][..],
+	)]);
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": model,
+		"max_output_tokens": 2048,
+		"input": "Classify the intent.",
+		"vendor_extensions": {"thinking_budget_tokens": 3072}
+	}))
+	.unwrap();
+	// With and without the catalog entry that marks the model as budget based.
+	for catalog in [
+		None,
+		Some(&catalog as &dyn crate::model_catalog::ModelCatalogHandle),
+	] {
+		let translated = super::from_responses::translate(&req, &provider, None, None, catalog)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["additionalModelRequestFields"],
+			json!({"thinking": {"type": "enabled", "budget_tokens": 2047}})
+		);
+		assert_eq!(translated["inferenceConfig"]["maxTokens"], 2048);
+	}
 }
 
 #[test]
