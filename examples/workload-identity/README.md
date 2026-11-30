@@ -112,7 +112,8 @@ upstream. With `deploymentIdentity` it gets the handling a token file gets:
 
 - It must be a JWT with at least 15 seconds left. A request whose token is
   missing, empty, not a JWT or expired is answered with 400 and is not sent to
-  the token endpoint. The caller's `Authorization` is never used in its place.
+  the token endpoint. A JWT here is three non-empty base64url segments whose
+  claims carry `exp`; the signature is not verified, the provider does that. The caller's `Authorization` is never used in its place.
 - A token endpoint that refuses it with 400, 401 or 403 makes the gateway
   answer 401. Any other failure status, a timeout or a network error is a 502.
 - The issued token must carry a usable expiry, `expires_at` caps it, and the
