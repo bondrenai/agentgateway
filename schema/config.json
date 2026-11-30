@@ -4202,6 +4202,10 @@
             "null"
           ]
         },
+        "deploymentIdentity": {
+          "description": "Treat a subject token read from the request (see `subjectToken.source`) as\nan identity the deployment presents, the way `subjectTokenFile` is treated,\nnot as the caller's own credential. Use it when a trusted caller attaches\nthe token. The token must be a JWT that has not expired, a token endpoint\nthat refuses it is reported as a refused backend credential (401), and the\nissued token must carry a usable expiry. Standalone configuration only.",
+          "type": "boolean"
+        },
         "subjectToken": {
           "description": "Where the subject token is read from, and its token type. Defaults to the\nAuthorization Bearer header with token type access_token.",
           "$ref": "#/$defs/TokenSpec",

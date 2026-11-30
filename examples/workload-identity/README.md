@@ -12,6 +12,13 @@ accepts two standalone configuration fields:
   cannot be combined with a file. Missing, expired, oversized, malformed, or
   unreadable files fail closed; caller Authorization is never a backup.
 
+- `deploymentIdentity: true`: take the subject from the request, as
+  `subjectToken.source` says, and still treat it as an identity the deployment
+  presents rather than as the caller's own credential. It is for a trusted
+  caller that attaches a short-lived identity token to each request, for
+  example a control plane that signs one per tenant. See "A deployment identity
+  from the request" below.
+
 An OpenAI model authentication block:
 
 ```yaml
@@ -72,11 +79,59 @@ or inference retry is added by these options. Existing issued tokens may remain 
 until their expiration; application-side connection revocation should stop new
 admissions immediately.
 
+## A deployment identity from the request
+
+```yaml
+auth:
+  oauthTokenExchange:
+    host: https://api.anthropic.com
+    path: /v1/oauth/token
+    grantType: jwtBearer
+    requestEncoding: json
+    deploymentIdentity: true
+    subjectToken:
+      source:
+        header:
+          name: x-identity-token
+      tokenType: urn:ietf:params:oauth:token-type:jwt
+    additionalParams:
+      federation_rule_id: '"fdrl_example"'
+      organization_id: '"org_example"'
+      workspace_id: '"wrkspc_example"'
+```
+
+The token is read from the request every time, including when the exchanged
+credential is cached, and the header is removed before the request goes
+upstream. With `deploymentIdentity` it gets the handling a token file gets:
+
+- It must be a JWT with at least 15 seconds left. A request whose token is
+  missing, empty, not a JWT or expired is answered with 400 and is not sent to
+  the token endpoint. The caller's `Authorization` is never used in its place.
+- A token endpoint that refuses it with 400, 401 or 403 makes the gateway
+  answer 401. Any other failure status, a timeout or a network error is a 502.
+- The issued token must carry a usable expiry, `expires_at` caps it, and the
+  refresh is strict, as described above. The token endpoint's reply is never
+  placed in logs or errors.
+
+The cache holds one entry per exact subject token, per token type and per
+evaluated additional parameter, and each configured exchange has its own
+cache. A credential issued for one token is never attached to a request that
+carries another, and a refusal is not cached: a refused token is exchanged
+again when it is next presented, and tokens that were accepted keep their
+credentials.
+
+Whoever can reach such a route can present a token, so it needs the same proof
+of the caller as a file-sourced route: the token says which identity to
+exchange, not that the caller may use the route. Add the header to
+`config.sensitiveHeaders` so its value is redacted wherever a log or trace
+expression reads request headers.
+
 These fields are currently standalone-only; the Kubernetes controller and xDS
 protocol are unchanged. Focused tests live in the OAuth module and the expiring
 cache module. Run with the repository's Rust toolchain:
 
 ```sh
 cargo test -p agentgateway workload_identity
+cargo test -p agentgateway deployment_identity
 cargo test -p agentgateway authentication_refresh
 ```

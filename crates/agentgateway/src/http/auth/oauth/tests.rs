@@ -66,6 +66,7 @@ fn base_auth(endpoint: Arc<SimpleBackendReference>) -> OAuthTokenExchangeAuth {
 		grant_type: OAuthGrantType::TokenExchange,
 		request_encoding: super::TokenRequestEncoding::default(),
 		subject_token_file: None,
+		deployment_identity: false,
 		subject_token: TokenSpec::default(),
 		actor_token: None,
 		audiences: vec![],
@@ -2974,4 +2975,418 @@ fn json_encoding_rejects_repeated_parameters_at_load() {
 		a.request_encoding = TokenRequestEncoding::Form;
 		a.validate_load().unwrap();
 	}
+}
+
+// ----- A deployment identity taken from the request (`deploymentIdentity`) -----
+
+const IDENTITY_HEADER: &str = "x-identity-token";
+
+/// A JWT that names `subject`, valid for another `expires_in` seconds. The
+/// signature differs per `signature` so two tokens can carry the same claims.
+fn identity_jwt(subject: &str, expires_in: i64, signature: &str) -> String {
+	let exp = jsonwebtoken::get_current_timestamp() as i64 + expires_in;
+	let unsigned = jwt_with_claims(&json!({"sub": subject, "exp": exp}));
+	format!("{}.{signature}", unsigned.trim_end_matches(".sig"))
+}
+
+/// A token endpoint that mints a credential naming the subject it was given, and
+/// refuses a subject whose name is an HTTP status with that status.
+async fn identity_token_endpoint() -> MockServer {
+	let mock = MockServer::start().await;
+	Mock::given(method("POST"))
+		.and(path("/token"))
+		.respond_with(|req: &wiremock::Request| {
+			let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+			let assertion = body["assertion"].as_str().unwrap();
+			#[derive(serde::Deserialize)]
+			struct Sub {
+				sub: String,
+			}
+			let sub = decode_unverified_jwt_claims::<Sub>(assertion).unwrap().sub;
+			match sub.parse::<u16>() {
+				Ok(status) => ResponseTemplate::new(status).set_body_json(json!({
+					"error": {"type": "authentication_error", "message": format!("refused {assertion}")},
+				})),
+				Err(_) => ResponseTemplate::new(200).set_body_json(json!({
+					"access_token": format!("minted-for-{sub}"),
+					"token_type": "Bearer",
+					"expires_in": 300,
+				})),
+			}
+		})
+		.mount(&mock)
+		.await;
+	mock
+}
+
+/// The exchange a route makes for an identity token a trusted caller attaches.
+fn request_identity_auth(endpoint: Arc<SimpleBackendReference>) -> OAuthTokenExchangeAuth {
+	let a = OAuthTokenExchangeAuth {
+		grant_type: OAuthGrantType::JwtBearer,
+		request_encoding: TokenRequestEncoding::Json,
+		deployment_identity: true,
+		subject_token: TokenSpec {
+			source: AuthorizationLocation::Header {
+				name: ::http::HeaderName::from_static(IDENTITY_HEADER),
+				prefix: None,
+			},
+			token_type: OAuthTokenType::Jwt,
+		},
+		additional_params: BTreeMap::from([(
+			"organization_id".to_string(),
+			Arc::new(cel::Expression::new_strict(r#""org-alpha""#).unwrap()),
+		)]),
+		..base_auth(endpoint)
+	};
+	a.validate_load().unwrap();
+	a
+}
+
+fn request_identity_backend_auth(a: OAuthTokenExchangeAuth) -> crate::http::auth::BackendAuth {
+	crate::http::auth::BackendAuth::new(crate::http::auth::BackendAuthKind::OAuthTokenExchange(
+		Box::new(a),
+	))
+}
+
+/// A request from the trusted caller: its own secret in Authorization, and the
+/// identity token, when it has one, in the configured header.
+fn request_with_identity(token: Option<&str>) -> crate::http::Request {
+	let mut builder = ::http::Request::builder()
+		.method(::http::Method::POST)
+		.uri("http://upstream/")
+		.header(::http::header::AUTHORIZATION, "Bearer caller-secret");
+	if let Some(token) = token {
+		builder = builder.header(IDENTITY_HEADER, token);
+	}
+	builder.body(Body::empty()).unwrap()
+}
+
+/// Applies the backend auth and returns what the upstream request would carry
+/// in Authorization.
+async fn exchange_identity(
+	backend_auth: &crate::http::auth::BackendAuth,
+	token: Option<&str>,
+) -> Result<String, ProxyError> {
+	let mut req = request_with_identity(token);
+	crate::http::auth::apply_backend_auth(&backend_info(), backend_auth, &mut req).await?;
+	assert!(
+		req.headers().get(IDENTITY_HEADER).is_none(),
+		"the identity token must not travel upstream"
+	);
+	let credential = req.headers().get(::http::header::AUTHORIZATION).unwrap();
+	assert!(credential.is_sensitive());
+	Ok(credential.to_str().unwrap().to_string())
+}
+
+#[test]
+fn deployment_identity_local_config() {
+	let a: OAuthTokenExchangeAuth = serde_json::from_value(json!({
+		"host": "localhost:8089",
+		"path": "/v1/oauth/token",
+		"grantType": "jwtBearer",
+		"requestEncoding": "json",
+		"deploymentIdentity": true,
+		"subjectToken": {
+			"source": {"header": {"name": IDENTITY_HEADER}},
+			"tokenType": TOKEN_TYPE_JWT,
+		},
+		"additionalParams": {"organization_id": "\"org-alpha\""},
+	}))
+	.unwrap();
+	a.validate_load().unwrap();
+	assert!(a.deployment_identity && a.is_deployment_identity());
+	assert_eq!(
+		serde_json::to_value(&a).unwrap()["deploymentIdentity"],
+		json!(true)
+	);
+
+	// Off unless asked for, and then absent from the serialized form.
+	let plain: OAuthTokenExchangeAuth =
+		serde_json::from_value(json!({"host": "localhost:8089"})).unwrap();
+	assert!(!plain.is_deployment_identity());
+	assert!(
+		serde_json::to_value(&plain)
+			.unwrap()
+			.get("deploymentIdentity")
+			.is_none()
+	);
+	// A token file is a deployment identity without the field.
+	let mut file = base_auth(Arc::new(SimpleBackendReference::Invalid));
+	file.subject_token_file = Some("/identity/token".into());
+	assert!(file.is_deployment_identity());
+
+	// The local check needs a JWT, as it does for a token file.
+	let mut opaque = request_identity_auth(Arc::new(SimpleBackendReference::Invalid));
+	opaque.subject_token.token_type = OAuthTokenType::AccessToken;
+	assert_load_err(opaque, "deploymentIdentity requires JWT or ID token type");
+}
+
+#[tokio::test]
+async fn deployment_identity_cache_is_keyed_on_the_exact_subject_token() {
+	let mock = identity_token_endpoint().await;
+	let backend_auth = request_identity_backend_auth(request_identity_auth(endpoint(&mock)));
+	let exchanges = || async { mock.received_requests().await.unwrap().len() };
+
+	// Two tokens whose routes would be identical in everything but the token.
+	let alpha = identity_jwt("workspace-alpha", 600, "sig");
+	let beta = identity_jwt("workspace-beta", 600, "sig");
+	for (token, credential, expected_exchanges) in [
+		(&alpha, "Bearer minted-for-workspace-alpha", 1),
+		(&beta, "Bearer minted-for-workspace-beta", 2),
+		// Each is then served its own credential, never the other's.
+		(&alpha, "Bearer minted-for-workspace-alpha", 2),
+		(&beta, "Bearer minted-for-workspace-beta", 2),
+	] {
+		assert_eq!(
+			exchange_identity(&backend_auth, Some(token)).await.unwrap(),
+			credential
+		);
+		assert_eq!(exchanges().await, expected_exchanges);
+	}
+
+	// The key is the token's bytes, not its claims: the same claims under another
+	// signature are another token, and are exchanged.
+	let resigned = identity_jwt("workspace-alpha", 600, "another-signature");
+	exchange_identity(&backend_auth, Some(&resigned))
+		.await
+		.unwrap();
+	assert_eq!(exchanges().await, 3);
+
+	// A second route with the same settings has its own cache.
+	let second = request_identity_backend_auth(request_identity_auth(endpoint(&mock)));
+	exchange_identity(&second, Some(&alpha)).await.unwrap();
+	assert_eq!(exchanges().await, 4);
+
+	// Every exchange carried the token of the request that caused it.
+	let sent: Vec<String> = mock
+		.received_requests()
+		.await
+		.unwrap()
+		.iter()
+		.map(|req| {
+			let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+			assert!(!String::from_utf8_lossy(&req.body).contains("caller-secret"));
+			assert!(!req.headers.contains_key("authorization"));
+			body["assertion"].as_str().unwrap().to_string()
+		})
+		.collect();
+	assert_eq!(sent, [alpha.clone(), beta, resigned, alpha]);
+}
+
+#[tokio::test]
+async fn deployment_identity_refusal_is_a_refused_credential_and_is_not_cached() {
+	let mock = identity_token_endpoint().await;
+	let backend_auth = request_identity_backend_auth(request_identity_auth(endpoint(&mock)));
+	let exchanges = || async { mock.received_requests().await.unwrap().len() };
+
+	let valid = identity_jwt("workspace-alpha", 600, "sig");
+	assert_eq!(
+		exchange_identity(&backend_auth, Some(&valid))
+			.await
+			.unwrap(),
+		"Bearer minted-for-workspace-alpha"
+	);
+	assert_eq!(exchanges().await, 1);
+
+	let mut expected_exchanges = 1;
+	for status in ["400", "401", "403"] {
+		let refused = identity_jwt(status, 600, "sig");
+		// Asked twice: a refusal is not remembered, as a success or as a failure.
+		for _ in 0..2 {
+			let err = exchange_identity(&backend_auth, Some(&refused))
+				.await
+				.unwrap_err();
+			assert!(
+				matches!(
+					err,
+					ProxyError::BackendAuthenticationFailed(BackendAuthError::Rejected(_))
+				),
+				"status {status}: {err:?}"
+			);
+			// The provider's reply can echo the token; none of it is kept.
+			let shown = format!("{err} {err:?}");
+			assert!(
+				!shown.contains(&refused) && !shown.contains("refused"),
+				"{shown}"
+			);
+			assert_eq!(
+				err.into_response_with_grpc(false).status(),
+				::http::StatusCode::UNAUTHORIZED
+			);
+			expected_exchanges += 1;
+			assert_eq!(exchanges().await, expected_exchanges);
+		}
+		// The refused token did not disturb the credential of a valid one.
+		assert_eq!(
+			exchange_identity(&backend_auth, Some(&valid))
+				.await
+				.unwrap(),
+			"Bearer minted-for-workspace-alpha"
+		);
+		assert_eq!(exchanges().await, expected_exchanges);
+	}
+
+	// A token first seen after the refusals is exchanged as usual.
+	assert_eq!(
+		exchange_identity(
+			&backend_auth,
+			Some(&identity_jwt("workspace-beta", 600, "sig"))
+		)
+		.await
+		.unwrap(),
+		"Bearer minted-for-workspace-beta"
+	);
+}
+
+#[tokio::test]
+async fn deployment_identity_provider_faults_are_not_refusals() {
+	let mock = identity_token_endpoint().await;
+	let backend_auth = request_identity_backend_auth(request_identity_auth(endpoint(&mock)));
+	// Throttling and server faults say nothing about the identity.
+	for status in ["429", "500", "503"] {
+		let err = exchange_identity(&backend_auth, Some(&identity_jwt(status, 600, "sig")))
+			.await
+			.unwrap_err();
+		assert!(
+			matches!(
+				err,
+				ProxyError::BackendAuthenticationFailed(BackendAuthError::CredentialProvider(_))
+			),
+			"status {status}: {err:?}"
+		);
+		assert_eq!(
+			err.into_response_with_grpc(false).status(),
+			::http::StatusCode::BAD_GATEWAY
+		);
+	}
+
+	// Neither does a token endpoint that answers too late, or not at all.
+	let slow = mock_token_endpoint(
+		ResponseTemplate::new(200)
+			.set_body_json(token_body())
+			.set_delay(Duration::from_secs(2)),
+	)
+	.await;
+	let mut a = request_identity_auth(endpoint(&slow));
+	a.target.policies = vec![BackendTrafficPolicy::HTTP(crate::types::backend::HTTP {
+		request_timeout: Some(Duration::from_millis(50)),
+		..Default::default()
+	})];
+	let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let unreachable = Arc::new(SimpleBackendReference::InlineBackend(Target::Address(
+		closed.local_addr().unwrap(),
+	)));
+	drop(closed);
+	for a in [a, request_identity_auth(unreachable)] {
+		let err = exchange_identity(
+			&request_identity_backend_auth(a),
+			Some(&identity_jwt("workspace-alpha", 600, "sig")),
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			matches!(
+				err,
+				ProxyError::BackendAuthenticationFailed(BackendAuthError::CredentialProvider(_))
+			),
+			"{err:?}"
+		);
+		assert_eq!(
+			err.into_response_with_grpc(false).status(),
+			::http::StatusCode::BAD_GATEWAY
+		);
+	}
+}
+
+#[tokio::test]
+async fn deployment_identity_without_a_usable_token_is_an_invalid_request() {
+	let mock = identity_token_endpoint().await;
+	let backend_auth = request_identity_backend_auth(request_identity_auth(endpoint(&mock)));
+	// A credential is cached for a valid token. No other request may be given it.
+	let valid = identity_jwt("workspace-alpha", 600, "sig");
+	exchange_identity(&backend_auth, Some(&valid))
+		.await
+		.unwrap();
+
+	let no_expiry = jwt_with_claims(&json!({"sub": "workspace-alpha"}));
+	for (case, token) in [
+		("missing", None),
+		("empty", Some(String::new())),
+		("blank", Some("   ".to_string())),
+		("not a JWT", Some("opaque-token".to_string())),
+		("no expiry", Some(no_expiry)),
+		("expired", Some(identity_jwt("workspace-alpha", -60, "sig"))),
+		(
+			"about to expire",
+			Some(identity_jwt("workspace-alpha", 10, "sig")),
+		),
+	] {
+		let err = exchange_identity(&backend_auth, token.as_deref())
+			.await
+			.unwrap_err();
+		assert!(matches!(err, ProxyError::InvalidRequest), "{case}: {err:?}");
+		assert_eq!(
+			err.into_response_with_grpc(false).status(),
+			::http::StatusCode::BAD_REQUEST,
+			"{case}"
+		);
+	}
+	// None of them reached the token endpoint, and the caller's own Authorization
+	// was never offered in the token's place.
+	assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deployment_identity_requires_a_usable_expiry_as_a_token_file_does() {
+	for (expiry, usable) in [
+		(json!({"expires_in": 3600}), true),
+		(json!({}), false),
+		(json!({"expires_in": 0}), false),
+		(json!({"expires_in": 1}), false),
+		(json!({"expires_at": 1}), false),
+		(
+			json!({"expires_in": 3600, "expires_at": "2026-11-29T12:00:00Z"}),
+			false,
+		),
+	] {
+		let mut body = json!({"access_token": "token", "token_type": "Bearer"});
+		body
+			.as_object_mut()
+			.unwrap()
+			.extend(expiry.as_object().unwrap().clone());
+		let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(body)).await;
+		let result = fetch_token_uncached(
+			&policy_client(),
+			&request_identity_auth(endpoint(&mock)),
+			&exchange_req("subject", TOKEN_TYPE_JWT),
+		)
+		.await;
+		assert_eq!(result.is_ok(), usable, "expiry {expiry}");
+		if let Err(err) = result {
+			// An unusable reply is the provider's fault, not a refusal.
+			assert_eq!(
+				err
+					.into_proxy_error()
+					.into_response_with_grpc(false)
+					.status(),
+				::http::StatusCode::BAD_GATEWAY,
+				"expiry {expiry}"
+			);
+		}
+	}
+
+	// An absolute expiry caps the lifetime the cache may assume.
+	let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(json!({
+		"access_token": "token", "token_type": "Bearer", "expires_in": 3600,
+		"expires_at": jsonwebtoken::get_current_timestamp() + 60,
+	})))
+	.await;
+	let token = fetch_token_uncached(
+		&policy_client(),
+		&request_identity_auth(endpoint(&mock)),
+		&exchange_req("subject", TOKEN_TYPE_JWT),
+	)
+	.await
+	.unwrap();
+	assert!(token.expires_in.unwrap() <= 60);
 }

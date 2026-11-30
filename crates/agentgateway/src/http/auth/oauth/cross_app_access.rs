@@ -140,6 +140,7 @@ impl From<CrossAppAccessAuthConfig> for CrossAppAccessAuth {
 			grant_type: OAuthGrantType::TokenExchange,
 			request_encoding: super::TokenRequestEncoding::default(),
 			subject_token_file: None,
+			deployment_identity: false,
 			subject_token: TokenSpec { source, token_type },
 			actor_token: None,
 			audiences: vec![audience],
