@@ -42,12 +42,20 @@ List them with `git log --reverse --oneline v1.7.0..bondren/v1.7.0 -- crates`.
 | Add file-sourced subject tokens and JSON encoding to OAuth token exchange | None yet. Written to be proposed: two opt-in `oauthTokenExchange` fields (`subjectTokenFile`, `requestEncoding`), strict cache refresh and a 401 for a refused deployment identity, all inactive unless the fields are set. Standalone configuration only. See `examples/workload-identity/README.md`. | Upstream can exchange a projected workload identity token at the OpenAI and Anthropic token endpoints. |
 | Upstream's Bedrock integration after v1.7.0: thirteen commits cherry-picked unchanged with `-x`, upstream pull requests 4115, 4211, 4199, 4297, 4298, 4299, 4310, 4432, 4449, 4459, 4300, 4420 and 4555. List them with `git log --oneline --grep='cherry picked from' v1.7.0..bondren/v1.7.0`. | All merged upstream. | The next upstream release, which contains them. Do not pick them again on that rebase. |
 | Keep the Responses to Anthropic conversion building on upstream's thinking display field | None. It adapts the conversion patch above to the picked commits. | Dropped with the conversion patch. |
+| Report a role STS refuses to assume as a refused backend credential | None yet. Written to be proposed: one classification in `auth.aws.assumeRole`, no new configuration. It reuses the `Rejected` error and its 401 from the token exchange patch above, so upstream needs that variant first or with it. | Upstream answers a refused `AssumeRole` with a status a caller can tell from an outage, and the Bedrock conformance checks pass. |
 
 The Bedrock picks change one default: on Bedrock's Runtime endpoint the gateway now calls the
 model's native API where one exists (Anthropic Messages for Claude, the OpenAI APIs for OpenAI
 models) and keeps Converse for the rest, which includes a Responses request to a Claude model.
 `AGENTGATEWAY_BEDROCK_RUNTIME_CONVERSE=true` restores Converse for every Runtime chat request.
 They also raise the AWS SDK crates to the versions upstream locked.
+
+A Bedrock route assumes a role in the customer's account (`auth.aws.assumeRole`). When STS
+refuses that role with `AccessDenied` or `ValidationError` (a deleted role, a trust policy or
+external ID that no longer admits the gateway, an ARN STS does not accept) the gateway answers
+401 instead of 502. STS throttling, STS faults and timeouts stay 502, and so does any failure of
+the gateway's own credentials, so a deployment fault never reads as a customer's credential being
+refused. A refusal is not remembered: each request asks STS again.
 
 What the conversion does not do: streaming (a streaming Responses request to an Anthropic
 provider is refused, as in upstream v1.7.0), custom and namespaced tools, and the hosted tools.
@@ -71,7 +79,9 @@ above. The patches touch little outside one new file,
 `crates/llm/src/conversion/messages/from_responses.rs`: the conversion table and three match arms
 in `crates/agentgateway/src/llm/mod.rs`, the error translation and a module declaration in
 `crates/llm/src/conversion/messages.rs`, the visibility of `ReasoningCarrier` in
-`crates/llm/src/conversion/bedrock.rs`, and the golden-test tables.
+`crates/llm/src/conversion/bedrock.rs`, and the golden-test tables. The refused role patch is in
+`crates/agentgateway/src/http/auth/aws.rs`, with a comment in `http/auth/mod.rs`, and makes
+`aws-sdk-sts` a direct dependency (`Cargo.toml`, `crates/agentgateway/Cargo.toml`, `Cargo.lock`).
 
 ### Check
 
