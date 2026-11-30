@@ -1343,6 +1343,127 @@ fn test_explicit_thinking_budget_stays_below_max_tokens() {
 	}
 }
 
+// Bedrock rejects a thinking budget when the tool choice forces tool use.
+#[test]
+fn test_forced_tool_choice_leaves_budget_thinking_off() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let model = "anthropic.claude-haiku-4-5-20251001-v1:0";
+	let enabled = json!({"thinking": {"type": "enabled", "budget_tokens": 4096}});
+	let forced = json!({"tool": {"name": "lookup"}});
+	let parameters = json!({"type": "object", "properties": {"q": {"type": "string"}}});
+
+	// (Responses tool_choice, Completions tool_choice, toolChoice sent, thinking sent)
+	let cases = [
+		(
+			json!({"type": "function", "name": "lookup"}),
+			json!({"type": "function", "function": {"name": "lookup"}}),
+			forced.clone(),
+			serde_json::Value::Null,
+		),
+		(
+			json!("required"),
+			json!("required"),
+			json!({"any": {}}),
+			serde_json::Value::Null,
+		),
+		(
+			json!("auto"),
+			json!("auto"),
+			json!({"auto": {}}),
+			enabled.clone(),
+		),
+		(
+			json!("none"),
+			json!("none"),
+			serde_json::Value::Null,
+			enabled.clone(),
+		),
+		(
+			serde_json::Value::Null,
+			serde_json::Value::Null,
+			serde_json::Value::Null,
+			enabled.clone(),
+		),
+	];
+	for (responses_choice, completions_choice, tool_choice, thinking) in cases {
+		let mut responses = json!({
+			"model": model,
+			"max_output_tokens": 16000,
+			"input": "Look it up.",
+			"reasoning": {"effort": "high"},
+			"tools": [{"type": "function", "name": "lookup", "parameters": parameters}]
+		});
+		let mut completions = json!({
+			"model": model,
+			"max_completion_tokens": 16000,
+			"messages": [{"role": "user", "content": "Look it up."}],
+			"reasoning_effort": "high",
+			"tools": [{"type": "function", "function": {"name": "lookup", "parameters": parameters}}]
+		});
+		if !responses_choice.is_null() {
+			responses["tool_choice"] = responses_choice.clone();
+			completions["tool_choice"] = completions_choice;
+		}
+
+		let req: types::responses::Request = serde_json::from_value(responses).unwrap();
+		let translated = super::from_responses::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["toolConfig"]["toolChoice"], tool_choice,
+			"responses {responses_choice}"
+		);
+		assert_eq!(
+			translated["additionalModelRequestFields"], thinking,
+			"responses {responses_choice}"
+		);
+
+		let req: types::completions::Request = serde_json::from_value(completions).unwrap();
+		let translated = super::from_completions::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["toolConfig"]["toolChoice"], tool_choice,
+			"completions {responses_choice}"
+		);
+		assert_eq!(
+			translated["additionalModelRequestFields"], thinking,
+			"completions {responses_choice}"
+		);
+	}
+
+	// Adaptive thinking is accepted with forced tool use, so it is still sent.
+	let catalog = crate::model_catalog::TestCatalog::new([(
+		model,
+		&[crate::model_catalog::tags::ADAPTIVE_THINKING][..],
+	)]);
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": model,
+		"input": "Look it up.",
+		"reasoning": {"effort": "high"},
+		"tools": [{"type": "function", "name": "lookup", "parameters": parameters}],
+		"tool_choice": {"type": "function", "name": "lookup"}
+	}))
+	.unwrap();
+	let translated = super::from_responses::translate(&req, &provider, None, None, Some(&catalog))
+		.unwrap()
+		.body;
+	let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+	assert_eq!(translated["toolConfig"]["toolChoice"], forced);
+	assert_eq!(
+		translated["additionalModelRequestFields"],
+		json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
+	);
+}
+
 #[test]
 fn test_responses_replay_drops_reasoning_without_signature() {
 	let provider = Provider {
