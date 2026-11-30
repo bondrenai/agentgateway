@@ -37,6 +37,10 @@ CLAUDE_MODEL = os.environ.get("CONFORMANCE_CLAUDE_MODEL", "claude-haiku-5-5")
 # on through text.format rather than a forced tool.
 CLAUDE_STRUCTURED_MODEL = os.environ.get("CONFORMANCE_CLAUDE_STRUCTURED_MODEL", "claude-sonnet-5-5")
 GEMINI_MODEL = os.environ.get("CONFORMANCE_GEMINI_MODEL", "gemini-3.5-flash-lite")
+# Bedrock inference profiles the built-in catalog prices. The second one thinks on a token budget
+# and has a colon in its name, which the request path and its signature must carry.
+BEDROCK_MODEL = "us.anthropic.claude-sonnet-5-5"
+BEDROCK_LEGACY_MODEL = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 
 # Stub-mode models. Their rates and thinking tags are pinned in CATALOG so the expected cost of a
 # request does not move when upstream refreshes its built-in catalog. Rates are per million tokens.
@@ -52,7 +56,50 @@ CATALOG = {"providers": {
         "claude-conformance-legacy": {"rates": RATES, "tags": ["legacy_thinking"]},
     }},
     "gcp.gemini": {"models": {"gemini-conformance": {"rates": RATES}}},
+    "aws.bedrock": {"models": {
+        BEDROCK_MODEL: {"rates": RATES, "tags": ["adaptive_thinking"]},
+        BEDROCK_LEGACY_MODEL: {"rates": RATES, "tags": ["legacy_thinking"]},
+    }},
 }}
+
+# Bedrock is customer-funded: every route assumes that customer's role, with the gateway's own
+# credentials as the base, and is reachable only with the gateway caller secret. Values are made
+# up per run so a leak check can search for them.
+GATEWAY_SECRET = "gateway-caller-secret-" + uuid.uuid4().hex
+BASE_ACCESS_KEY_ID = "AKIACONFORMANCEBASE0"
+BASE_SECRET_ACCESS_KEY = "base-secret-key-" + uuid.uuid4().hex
+GATEWAY_ROLE = "arn:aws:iam::999900001111:role/BondrenGateway"
+GATEWAY_SESSION = "bondren-gateway"
+WEB_IDENTITY_TOKEN = "web-identity-token-" + uuid.uuid4().hex * 8
+TARGET_TENANT = str(uuid.uuid4())
+# The gateway's ambient region is a third one, so a call can only carry a route's region.
+AMBIENT_REGION = "eu-central-1"
+BEDROCK_ROUTES = {
+    "bedrock": {
+        "models": (BEDROCK_MODEL, BEDROCK_LEGACY_MODEL), "region": "us-west-2",
+        "roleArn": "arn:aws:iam::111122223333:role/BondrenBedrock",
+        "externalId": "external-id-" + uuid.uuid4().hex, "sessionName": "bondren-conformance"},
+    # The route as the product writes it: matched on the tenant as well, with prompt caching.
+    "bedrock-target": {
+        "models": (BEDROCK_MODEL,), "region": "us-east-1", "tenant": TARGET_TENANT, "promptCaching": True,
+        "roleArn": "arn:aws:iam::222233334444:role/BondrenBedrock",
+        "externalId": "external-id-" + uuid.uuid4().hex, "sessionName": "bondren-target"},
+    # The product verifies a connection with a route that has no external ID and expects AWS to refuse it.
+    "bedrock-no-external-id": {
+        "models": (BEDROCK_MODEL,), "region": "us-west-2",
+        "roleArn": "arn:aws:iam::333344445555:role/BondrenBedrock", "sessionName": "bondren-verify"},
+    "bedrock-refused": {
+        "models": (BEDROCK_MODEL,), "region": "us-west-2",
+        "roleArn": "arn:aws:iam::444455556666:role/BondrenBedrock",
+        "externalId": "external-id-" + uuid.uuid4().hex, "sessionName": "bondren-refused"},
+    # No base URL, so the gateway works out the Bedrock host itself. The region does not exist and
+    # its host resolves to the container's own loopback: the call can go nowhere.
+    "bedrock-aws-host": {
+        "models": (BEDROCK_MODEL,), "region": "stub-region-1", "awsHost": True,
+        "roleArn": "arn:aws:iam::555566667777:role/BondrenBedrock",
+        "externalId": "external-id-" + uuid.uuid4().hex, "sessionName": "bondren-aws-host"},
+}
+BEDROCK_AWS_HOST = "bedrock-runtime.stub-region-1.amazonaws.com"
 
 CONFIG = """\
 config:
@@ -130,7 +177,7 @@ llm:
         - headers:
             - name: x-bondren-route
               value: {{ exact: live }}
-frontendPolicies:
+{bedrock}frontendPolicies:
   accessLog:
     database:
       add:
@@ -139,13 +186,46 @@ frontendPolicies:
         bondren_route: 'default(metadata.bondren_route, request.headers["x-bondren-route"])'
 """
 
+BEDROCK_ENTRY = """\
+    - name: "{model}"
+      provider: bedrock
+      requestTransformation: *stripInternalHeaders
+      params: {{ awsRegion: {region}, bedrockEndpointPreference: runtimeOnly{base} }}
+{caching}      matches:
+        - headers:
+{headers}
+      auth:
+        aws:
+          assumeRole:
+{role}
+"""
+
+
+def bedrock_config(stub):
+    """One model entry per Bedrock route and model, in the shape the product writes."""
+    entries = []
+    for name, route in BEDROCK_ROUTES.items():
+        headers = [("x-bondren-route", name), ("x-bondren-mode", "byo"), ("authorization", "Bearer " + GATEWAY_SECRET)]
+        if "tenant" in route:
+            headers.insert(1, ("x-bondren-tenant", route["tenant"]))
+        for model in route["models"]:
+            entries.append(BEDROCK_ENTRY.format(
+                model=model, region=route["region"],
+                base="" if route.get("awsHost") else ', baseUrl: "%s%s"' % (stub, stubs.BEDROCK),
+                caching="      promptCaching: {}\n" if route.get("promptCaching") else "",
+                headers="\n".join('            - name: %s\n              value: { exact: "%s" }' % h for h in headers),
+                role="\n".join('            %s: "%s"' % (key, route[key])
+                               for key in ("roleArn", "externalId", "sessionName") if key in route)))
+    return "".join(entries)
+
+
 ROW_COLUMNS = (
     "http_status, error, has_payload, gen_ai_provider_name, gen_ai_request_model, gen_ai_response_model, input_tokens, "
     "output_tokens, total_tokens, cache_read_input_tokens, cache_creation_input_tokens, "
     "reasoning_tokens, cost, agentgateway_user, agentgateway_group, attributes_json"
 )
 
-SECRETS = []
+SECRETS = [GATEWAY_SECRET, BASE_SECRET_ACCESS_KEY, WEB_IDENTITY_TOKEN]
 
 
 def scrub(text):
@@ -213,7 +293,7 @@ class Reply:
 class Lab:
     """The gateway under test with its request-log database, and the stub the stub-mode routes use."""
 
-    def __init__(self, image, platform_arg=None, keep=False, record=None):
+    def __init__(self, image, platform_arg=None, keep=False, record=None, web_identity=False):
         self.image, self.platform, self.keep, self.record = image, platform_arg, keep, record
         self.check = ""
         self.calls = 0
@@ -221,17 +301,22 @@ class Lab:
         self.network = "agw-conformance-" + self.id
         self.postgres = self.network + "-pg"
         self.gateway = self.network + "-gw"
+        # A second gateway whose own AWS credentials come from a web identity token file, as in
+        # production, instead of static keys. Stub mode only.
+        self.web_identity_gateway = self.network + "-gw-wi" if web_identity else None
         self.stub = stubs.Stub()
         self.tmp = None
-        self.port = None
+        self.ports = {}
 
     def __enter__(self):
         # Containers reach the host's loopback on Docker Desktop, the bridge address on Linux.
         stub_port = self.stub.start("127.0.0.1" if platform.system() == "Darwin" else "0.0.0.0")
         self.tmp = tempfile.TemporaryDirectory(prefix="agw-conformance-")
         os.chmod(self.tmp.name, 0o755)
-        config = CONFIG.format(postgres=self.postgres, stub="http://host.docker.internal:%d" % stub_port)
-        for name, content in (("config.yaml", config), ("catalog.json", json.dumps(CATALOG))):
+        stub = "http://host.docker.internal:%d" % stub_port
+        config = CONFIG.format(postgres=self.postgres, stub=stub, bedrock=bedrock_config(stub))
+        for name, content in (("config.yaml", config), ("catalog.json", json.dumps(CATALOG)),
+                              ("web-identity-token", WEB_IDENTITY_TOKEN)):
             path = os.path.join(self.tmp.name, name)
             with open(path, "w") as f:
                 f.write(content)
@@ -241,22 +326,35 @@ class Lab:
                "-e", "POSTGRES_USER=agw", "-e", "POSTGRES_PASSWORD=agw", "-e", "POSTGRES_DB=agw", POSTGRES_IMAGE)
         self._wait("postgres", lambda: "accepting" in docker(
             "exec", self.postgres, "pg_isready", "-U", "agw", "-d", "agw", check=False))
-        self.port = free_port()
-        run = ["run", "-d", "--name", self.gateway, "--network", self.network,
-               "--add-host", "host.docker.internal:host-gateway",
-               "-p", "127.0.0.1:%d:4000" % self.port, "-v", self.tmp.name + ":/cfg:ro"]
+        # STS is the one AWS endpoint the gateway reaches through the AWS SDK, which takes its
+        # address from the environment. Bedrock itself is redirected per route, by params.baseUrl.
+        aws = {"AWS_ENDPOINT_URL_STS": stub + stubs.STS, "AWS_REGION": AMBIENT_REGION, "AWS_EC2_METADATA_DISABLED": "true"}
+        self._start(self.gateway, dict(aws, AWS_ACCESS_KEY_ID=BASE_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY=BASE_SECRET_ACCESS_KEY))
+        if self.web_identity_gateway:
+            self._start(self.web_identity_gateway, dict(
+                aws, AWS_WEB_IDENTITY_TOKEN_FILE="/cfg/web-identity-token", AWS_ROLE_ARN=GATEWAY_ROLE,
+                AWS_ROLE_SESSION_NAME=GATEWAY_SESSION))
+        return self
+
+    def _start(self, name, env):
+        self.ports[name] = free_port()
+        run = ["run", "-d", "--name", name, "--network", self.network,
+               "--add-host", "host.docker.internal:host-gateway", "--add-host", BEDROCK_AWS_HOST + ":127.0.0.1",
+               "-p", "127.0.0.1:%d:4000" % self.ports[name], "-v", self.tmp.name + ":/cfg:ro"]
+        for key, value in env.items():
+            run += ["-e", "%s=%s" % (key, value)]
         if self.platform:
             run += ["--platform", self.platform]
         docker(*run, self.image, "-f", "/cfg/config.yaml")
-        self._wait("gateway", self._listening)
-        return self
+        self._wait("gateway", lambda: self._listening(name))
 
     def __exit__(self, *exc):
         self.stub.stop()
+        containers = [name for name in (self.gateway, self.web_identity_gateway, self.postgres) if name]
         if self.keep:
-            print("kept: containers %s %s, network %s" % (self.gateway, self.postgres, self.network))
+            print("kept: containers %s, network %s" % (" ".join(containers), self.network))
             return
-        docker("rm", "-f", "-v", self.gateway, self.postgres, check=False)
+        docker("rm", "-f", "-v", *containers, check=False)
         docker("network", "rm", self.network, check=False)
         self.tmp.cleanup()
 
@@ -268,26 +366,31 @@ class Lab:
             time.sleep(0.5)
         raise RuntimeError("%s did not become ready:\n%s" % (what, self.logs()))
 
-    def _listening(self):
-        if "true" not in docker("inspect", "-f", "{{.State.Running}}", self.gateway, check=False):
-            raise RuntimeError("the gateway container exited:\n" + self.logs())
+    def _listening(self, name):
+        if "true" not in docker("inspect", "-f", "{{.State.Running}}", name, check=False):
+            raise RuntimeError("the gateway container exited:\n" + self.logs(gateway=name))
         try:
-            urllib.request.urlopen("http://127.0.0.1:%d/" % self.port, timeout=2)
+            urllib.request.urlopen("http://127.0.0.1:%d/" % self.ports[name], timeout=2)
         except urllib.error.HTTPError:
             return True
         except OSError:
             return False
         return True
 
-    def logs(self, tail=25):
-        return scrub(docker("logs", "--tail", str(tail), self.gateway, check=False))
+    def logs(self, tail=25, gateway=None):
+        return scrub(docker("logs", "--tail", str(tail), gateway or self.gateway, check=False))
 
-    def call(self, body, key, route="stub", path="/v1/responses", purpose="assist"):
+    def output(self):
+        """Everything the gateways have written to stdout and stderr."""
+        return "\n".join(docker("logs", name, check=False) for name in (self.gateway, self.web_identity_gateway) if name)
+
+    def call(self, body, key, route="stub", path="/v1/responses", purpose="assist", tenant=None, gateway=None):
         """One product request: the caller's provider key as the bearer credential, plus the
-        attribution headers the product sets. Each call gets its own synthetic tenant."""
-        tenant = str(uuid.uuid4())
+        attribution headers the product sets. Each call gets its own synthetic tenant unless the
+        route is matched on one."""
+        tenant = tenant or str(uuid.uuid4())
         request = urllib.request.Request(
-            "http://127.0.0.1:%d%s" % (self.port, path), method="POST",
+            "http://127.0.0.1:%d%s" % (self.ports[gateway or self.gateway], path), method="POST",
             data=json.dumps(body, separators=(",", ":")).encode(),
             headers={"Content-Type": "application/json", "Authorization": "Bearer " + key,
                      "x-bondren-tenant": tenant, "x-bondren-purpose": purpose,
@@ -685,6 +788,401 @@ def gemini_image(lab):
                   "never reaches a Gemini model (upstream behaviour, unchanged by the fork)")
 
 
+# The request_logs counts for the stub's Converse usage. Converse reports no reasoning tokens.
+BEDROCK_TOKENS = dict(ANTHROPIC_TOKENS, reasoning_tokens=0)
+BEDROCK_TOOL_CALL = [{"id": "tooluse_conformance", "name": "probe_tool", "arguments": {"echo": stubs.TOOL_MARKER}}]
+BEDROCK_THINKING = {"reasoningContent": {"reasoningText": {"text": stubs.ANTHROPIC_THINKING,
+                                                          "signature": stubs.ANTHROPIC_SIGNATURE}}}
+
+
+def bedrock_call(lab, body, route="bedrock", **options):
+    """One product request to a Bedrock route: the bearer credential is the gateway caller secret."""
+    return lab.call(body, GATEWAY_SECRET, route=route, **options)
+
+
+def aws_requests(lab):
+    """What reached AWS since the last look: the STS action, or the path of anything else."""
+    return [r["form"].get("Action") if "form" in r else r["path"] for r in lab.stub.take()]
+
+
+def bedrock_upstream(lab, route="bedrock", model=BEDROCK_MODEL):
+    """The Converse request the stub received for a check's last call, once it is shown how it got
+    there: only STS before it, nothing of the caller's forwarded to AWS, and a SigV4 signature made
+    with the credential STS issued for exactly this route's role. The STS requests that preceded
+    it are returned under "sts"; there are none while the gateway holds the role's credential."""
+    requests = lab.stub.take()
+    expect(requests, "nothing reached the stub")
+    for r in requests:
+        same(sorted(k for k in r["headers"] if k.startswith("x-bondren-")), [], "internal x-bondren-* headers sent to AWS")
+        expect(GATEWAY_SECRET not in json.dumps(r["headers"]) + r["raw"].decode("utf-8", "replace"),
+               "the gateway caller secret was sent to AWS on %s" % r["path"])
+    sent, sts = requests[-1], requests[:-1]
+    same([r["path"].rstrip("/") for r in sts], [stubs.STS] * len(sts), "requests before the Bedrock call")
+    same(sent["path"], "%s/model/%s/converse" % (stubs.BEDROCK, model), "Bedrock path")
+    config = BEDROCK_ROUTES[route]
+    signed = stubs.sigv4(sent)
+    expect(signed, "the Bedrock call is not SigV4-signed: %r" % sent["headers"].get("authorization", "")[:40])
+    same([signed["region"], signed["service"]], [config["region"], "bedrock"], "Bedrock signing region and service")
+    issued = next((c for c in lab.stub.issued if c["AccessKeyId"] == signed["key_id"]), None)
+    expect(issued, "the Bedrock call is signed with %s, a key STS did not issue" % signed["key_id"])
+    same({key: issued.get(key) for key in ("Action", "RoleArn", "ExternalId", "RoleSessionName")},
+         {"Action": "AssumeRole", "RoleArn": config["roleArn"], "ExternalId": config.get("externalId"),
+          "RoleSessionName": config["sessionName"]}, "the AssumeRole call behind the signing credential")
+    same(sent["headers"].get("x-amz-security-token"), issued["SessionToken"], "x-amz-security-token")
+    expect({"host", "x-amz-date", "x-amz-security-token"} <= set(signed["headers"]),
+           "the Bedrock signature does not cover %s" % signed["headers"])
+    same(signed["signature"], stubs.sigv4_signature(sent, issued["SecretAccessKey"]), "Bedrock signature")
+    return dict(sent, sts=sts)
+
+
+def base_signed(request, region, key_id, secret_access_key, session_token=None):
+    """An AssumeRole request is signed for STS, in the route's region, with the gateway's own credential."""
+    signed = stubs.sigv4(request)
+    expect(signed, "the AssumeRole call is not SigV4-signed")
+    same([signed["key_id"], signed["region"], signed["service"]], [key_id, region, "sts"], "AssumeRole signing scope")
+    same(request["headers"].get("x-amz-security-token"), session_token, "AssumeRole session token")
+    same(signed["signature"], stubs.sigv4_signature(request, secret_access_key), "AssumeRole signature")
+
+
+@stub_check
+def bedrock_text(lab):
+    body = fixture("text", BEDROCK_MODEL)
+    reply = bedrock_call(lab, body)
+    sent = bedrock_upstream(lab)
+    same(sent["body"], {
+        "messages": [{"role": "user", "content": [{"text": "Reply with the single word ok."}]}],
+        "system": [{"text": "You are a careful assistant."}],
+        "inferenceConfig": {"maxTokens": 256},
+    }, "upstream Converse request")
+    parsed = reply.parsed()
+    same(parsed["text"], stubs.TEXT_MARKER, "reply text")
+    same(parsed["usage"], ANTHROPIC_USAGE, "reply usage")
+    same([item["type"] for item in parsed["replay"]], ["reasoning", "message"], "reply output items")
+    check_row(lab, reply, "aws.bedrock", BEDROCK_MODEL, BEDROCK_TOKENS, ANTHROPIC_COST, route="bedrock")
+
+
+@stub_check
+def bedrock_route_as_the_product_writes_it(lab):
+    """Matched on route, tenant, mode and the caller secret; the customer's role assumed with the
+    route's external ID and session name; the prompt cached by policy."""
+    route = BEDROCK_ROUTES["bedrock-target"]
+    body = fixture("text", BEDROCK_MODEL, instructions="Stay factual and brief. " * 400)
+    body["input"] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
+        {"role": "assistant", "content": "Hi"},
+        {"role": "user", "content": [{"type": "input_text", "text": "Reply with the single word ok."}]},
+    ]
+    reply = bedrock_call(lab, body, route="bedrock-target", tenant=TARGET_TENANT)
+    sent = bedrock_upstream(lab, "bedrock-target")
+    same([r["form"] for r in sent["sts"]], [{
+        "Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": route["roleArn"],
+        "RoleSessionName": route["sessionName"], "ExternalId": route["externalId"]}], "AssumeRole request")
+    base_signed(sent["sts"][0], route["region"], BASE_ACCESS_KEY_ID, BASE_SECRET_ACCESS_KEY)
+    mark = {"cachePoint": {"type": "default"}}
+    same(sent["body"]["system"], [{"text": body["instructions"]}, mark], "system prompt and its cache point")
+    same(sent["body"]["messages"][1]["content"], [{"text": "Hi"}, mark], "cache point on the conversation prefix")
+    reply.parsed()
+    check_row(lab, reply, "aws.bedrock", BEDROCK_MODEL, BEDROCK_TOKENS, ANTHROPIC_COST, route="bedrock-target")
+
+    # The credential is kept: the next request does not go back to STS.
+    bedrock_call(lab, body, route="bedrock-target", tenant=TARGET_TENANT).parsed()
+    same(bedrock_upstream(lab, "bedrock-target")["sts"], [], "STS requests while the role's credential is held")
+
+    # Another tenant, or a caller without the gateway secret, does not reach the route.
+    for reply in (bedrock_call(lab, body, route="bedrock-target"),
+                  lab.call(body, "not-the-gateway-secret", route="bedrock-target", tenant=TARGET_TENANT)):
+        same([reply.status, reply.error()["code"]], [404, "model_not_found"], "reply to a request the route does not match")
+    same(lab.stub.take(), [], "upstream requests for unmatched callers")
+
+
+@stub_check
+def bedrock_route_without_external_id(lab):
+    """The product verifies a connection through a route that has no external ID: none is sent."""
+    route = BEDROCK_ROUTES["bedrock-no-external-id"]
+    bedrock_call(lab, fixture("text", BEDROCK_MODEL), route="bedrock-no-external-id").parsed()
+    sent = bedrock_upstream(lab, "bedrock-no-external-id")
+    same([r["form"] for r in sent["sts"]], [{
+        "Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": route["roleArn"],
+        "RoleSessionName": route["sessionName"]}], "AssumeRole request")
+
+
+@stub_check
+def bedrock_runtime_host(lab):
+    """Without a base URL the call goes to the Runtime host of the route's region."""
+    reply = bedrock_call(lab, fixture("text", BEDROCK_MODEL), route="bedrock-aws-host")
+    same(aws_requests(lab), ["AssumeRole"], "requests that reached the stub")
+    expect(reply.status >= 500, "a call to an unreachable host answered %d" % reply.status)
+    same(lab.row(reply)["attributes_json"].get("endpoint"), BEDROCK_AWS_HOST + ":443", "upstream endpoint")
+
+
+@stub_check
+def bedrock_forced_strict_tool(lab):
+    reply = bedrock_call(lab, fixture("forced-strict-tool", BEDROCK_MODEL))
+    sent = bedrock_upstream(lab)["body"]
+    spec = sent["toolConfig"]["tools"][0]["toolSpec"]
+    same({key: spec.get(key) for key in ("name", "description", "inputSchema")},
+         {"name": "probe_tool", "description": "Echo a word back.", "inputSchema": {"json": TOOL_SCHEMA}}, "upstream tool")
+    same(sent["toolConfig"]["toolChoice"], {"tool": {"name": "probe_tool"}}, "upstream toolChoice")
+    parsed = reply.parsed()
+    same(parsed["calls"], BEDROCK_TOOL_CALL, "tool call")
+    same([item["type"] for item in parsed["replay"]], ["reasoning", "message", "function_call"], "reply output items")
+
+
+@stub_check
+def bedrock_strict_tool(lab):
+    bedrock_call(lab, fixture("forced-strict-tool", BEDROCK_MODEL)).parsed()
+    if bedrock_upstream(lab)["body"]["toolConfig"]["tools"][0]["toolSpec"].get("strict") is not True:
+        raise Gap("the Responses to Converse conversion drops a function tool's strict flag (Converse has "
+                  "toolSpec.strict), so Bedrock is not asked to hold the tool input to its schema (upstream "
+                  "behaviour, unchanged by the fork)")
+
+
+@stub_check
+def bedrock_tool_loop_replays_signed_reasoning(lab):
+    first_body = fixture("forced-strict-tool", BEDROCK_MODEL)
+    first = bedrock_call(lab, first_body).parsed()
+    bedrock_upstream(lab)
+    second_body = product.replay_input(first_body, first, "Invalid input: echo must be the word pineapple.")
+    # Reasoning another provider encrypted carries nothing Bedrock can read: it is dropped, not refused.
+    second_body["input"].insert(1, {"type": "reasoning", "id": "rs_other", "summary": [],
+                                    "encrypted_content": stubs.OPENAI_REASONING})
+    second = bedrock_call(lab, second_body).parsed()
+    sent = bedrock_upstream(lab)["body"]
+    same(sent["messages"][1:], [
+        {"role": "assistant", "content": [
+            BEDROCK_THINKING,
+            {"text": "Checking the supplied evidence."},
+            {"toolUse": {"toolUseId": "tooluse_conformance", "name": "probe_tool", "input": {"echo": stubs.TOOL_MARKER}}},
+        ]},
+        {"role": "user", "content": [{"toolResult": {
+            "toolUseId": "tooluse_conformance", "status": None,
+            "content": [{"text": "Invalid input: echo must be the word pineapple."}]}}]},
+    ], "replayed assistant turn upstream")
+    same(second["calls"][0]["arguments"], {"echo": stubs.CORRECTED_MARKER}, "corrected tool call")
+
+
+@stub_check
+def bedrock_unsigned_reasoning(lab):
+    """Reasoning text without a signature (a reply's reasoning item whose encrypted_content was
+    lost, or one from a provider that does not sign) cannot be verified by Claude."""
+    body = fixture("text", BEDROCK_MODEL)
+    body["input"] = [
+        body["input"][0],
+        {"type": "reasoning", "id": "rs_unsigned", "summary": [],
+         "content": [{"type": "reasoning_text", "text": "An unsigned thought."}]},
+        {"type": "message", "id": "msg_earlier", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": "ok", "annotations": []}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Again."}]},
+    ]
+    bedrock_call(lab, body).parsed()
+    assistant = bedrock_upstream(lab)["body"]["messages"][1]["content"]
+    if assistant != [{"text": "ok"}]:
+        same(assistant, [{"reasoningContent": {"reasoningText": {"text": "An unsigned thought."}}}, {"text": "ok"}],
+             "replayed assistant turn upstream")
+        raise Gap("the Responses to Converse conversion replays reasoning text that has no signature as a "
+                  "reasoningContent block without one, where the Responses to Anthropic conversion drops it "
+                  "(upstream behaviour, unchanged by the fork)")
+
+
+@stub_check
+def bedrock_effort(lab):
+    def thinking(model, effort, max_output_tokens=4096):
+        body = fixture("text", model, max_output_tokens=max_output_tokens)
+        if effort:
+            body["reasoning"] = {"effort": effort}
+        bedrock_call(lab, body).parsed()
+        return bedrock_upstream(lab, model=model)["body"].get("additionalModelRequestFields")
+
+    def adaptive(effort):
+        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
+
+    same(thinking(BEDROCK_MODEL, "high"), adaptive("high"), "adaptive model, effort high")
+    same(thinking(BEDROCK_MODEL, "minimal"), adaptive("low"), "adaptive model, effort minimal")
+    same(thinking(BEDROCK_MODEL, "none"), None, "adaptive model, effort none")
+    same(thinking(BEDROCK_MODEL, None), None, "adaptive model, no effort")
+    same(thinking(BEDROCK_LEGACY_MODEL, "medium"), {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+         "budget model, effort medium")
+
+
+@stub_check
+def bedrock_background_request(lab):
+    """The product marks background work service_tier=flex, which Bedrock has: it is carried over."""
+    reply = bedrock_call(lab, fixture("background", BEDROCK_MODEL))
+    sent = bedrock_upstream(lab)["body"]
+    same(sent.get("serviceTier"), {"type": "flex"}, "upstream serviceTier")
+    same(sent.get("additionalModelRequestFields"),
+         {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, "effort upstream")
+    same(reply.parsed()["calls"], BEDROCK_TOOL_CALL, "tool call")
+
+
+@stub_check
+def bedrock_text_format(lab):
+    body = fixture("text-format", BEDROCK_MODEL)
+    reply = bedrock_call(lab, body)
+    sent = bedrock_upstream(lab)["body"]
+    schema = sent["outputConfig"]["textFormat"]["structure"]["jsonSchema"]
+    # Converse takes the schema as a JSON string.
+    same(dict(schema, schema=json.loads(schema["schema"])),
+         {"name": "city_fact", "schema": body["text"]["format"]["schema"]}, "upstream JSON schema")
+    same(sent["outputConfig"]["textFormat"]["type"], "json_schema", "upstream textFormat type")
+    same(json.loads(reply.parsed()["text"]), {"echo": stubs.STRUCTURED_MARKER}, "structured reply")
+
+
+@stub_check
+def bedrock_image(lab):
+    body = fixture("image", BEDROCK_MODEL)
+    bedrock_call(lab, body).parsed()
+    sent = bedrock_upstream(lab)["body"]
+    data = body["input"][0]["content"][1]["image_url"].split(",", 1)[1]
+    same(sent["messages"][0]["content"], [
+        {"text": "What colour is this square?"},
+        {"image": {"format": "png", "source": {"bytes": data}}},
+    ], "upstream image content")
+
+
+@stub_check
+def bedrock_output_limit(lab):
+    lab.stub.force(200, {
+        "output": {"message": {"role": "assistant", "content": [{"text": "The answer begins"}]}},
+        "stopReason": "max_tokens", "usage": {"inputTokens": 18, "outputTokens": 4, "totalTokens": 22}},
+        path=stubs.BEDROCK)
+    reply = bedrock_call(lab, fixture("text", BEDROCK_MODEL))
+    bedrock_upstream(lab)
+    try:
+        product.parse_reply(reply.raw)
+    except product.OutputLimit:
+        return
+    except product.ContractError as err:
+        details = json.loads(reply.raw).get("incomplete_details")
+        if details == {"reason": "max_tokens"}:
+            raise Gap("a max_tokens stop comes back as incomplete_details.reason max_tokens, where the Responses "
+                      "API and the product say max_output_tokens: the product reads the reply as a failed call, "
+                      "not as the output limit (upstream behaviour, unchanged by the fork)")
+        raise Failed("a max_tokens stop must read as the output limit, got: %s" % err)
+    raise Failed("a max_tokens stop was reported as a completed reply")
+
+
+BEDROCK_ERRORS = (
+    (403, "AccessDeniedException", "You don't have access to the model with the specified model ID."),
+    (404, "ResourceNotFoundException", "The provided model identifier is invalid."),
+    (429, "ThrottlingException", "Too many requests, please wait before trying again."),
+)
+
+
+def bedrock_error(lab, status, kind, message):
+    lab.stub.force(status, {"message": message}, {"x-amzn-errortype": kind, "retry-after": "7"}, path=stubs.BEDROCK)
+    reply = bedrock_call(lab, fixture("text", BEDROCK_MODEL))
+    bedrock_upstream(lab)
+    return reply
+
+
+@stub_check
+def bedrock_errors_keep_status_and_message(lab):
+    for status, kind, message in BEDROCK_ERRORS:
+        reply = bedrock_error(lab, status, kind, message)
+        same([reply.status, reply.headers.get("retry-after")], [status, "7"], "status and retry-after for " + kind)
+        same(reply.error()["message"], message, "error message for " + kind)
+        same(lab.row(reply)["http_status"], status, "request_logs.http_status for " + kind)
+
+
+@stub_check
+def bedrock_error_types(lab):
+    generic = [str(status) for status, kind, message in BEDROCK_ERRORS
+               if [bedrock_error(lab, status, kind, message).error()[k] for k in ("type", "code")] == ["invalid_request_error", ""]]
+    if generic:
+        raise Gap("Bedrock errors %s all reach the caller as type invalid_request_error with no code: Bedrock's "
+                  "error type stays in the x-amzn-errortype response header and is not put in the body, where only "
+                  "the HTTP status tells a refused model from a missing one from throttling (upstream behaviour, "
+                  "unchanged by the fork)" % ", ".join(generic))
+
+
+@stub_check
+def bedrock_refused_role_is_a_refused_credential(lab):
+    """When STS refuses the customer's role the caller gets 401, as for a provider key that no
+    longer works. STS being throttled or down stays a 5xx, and nothing is remembered: the next
+    request asks STS again."""
+    route = BEDROCK_ROUTES["bedrock-refused"]
+    body = fixture("text", BEDROCK_MODEL)
+    refusals = (
+        (403, "AccessDenied", "User: arn:aws:iam::999900001111:user/gateway is not authorized to perform: "
+                              "sts:AssumeRole on resource: " + route["roleArn"]),
+        (400, "ValidationError", "1 validation error detected: Value '%s' at 'roleArn' failed to satisfy "
+                                 "constraint: Member must have length greater than or equal to 20" % route["roleArn"]),
+    )
+    for status, code, message in refusals:
+        lab.stub.force(status, stubs.sts_error(code, message), path=stubs.STS, action="AssumeRole")
+        reply = bedrock_call(lab, body, route="bedrock-refused")
+        same(aws_requests(lab), ["AssumeRole"], "requests that reached AWS for " + code)
+        same([reply.status, reply.raw.decode()], [401, "backend authentication failed"], "reply to a refused role, " + code)
+        row = lab.row(reply)
+        same([row["http_status"], row["error"]],
+             [401, "backend authentication failed: STS refused to assume the configured role: %s (status %d)" % (code, status)],
+             "request_logs row for a refused role")
+    for status, code in ((400, "Throttling"), (503, "ServiceUnavailable")):
+        # The AWS SDK retries these, so the stub keeps answering the same.
+        lab.stub.force(status, stubs.sts_error(code, "Rate exceeded"), path=stubs.STS, action="AssumeRole", times=20)
+        reply = bedrock_call(lab, body, route="bedrock-refused")
+        lab.stub.reset()
+        expect(500 <= reply.status <= 599, "STS answering %s must stay a gateway-side failure, got %d" % (code, reply.status))
+    bedrock_call(lab, body, route="bedrock-refused").parsed()
+    same(len(bedrock_upstream(lab, "bedrock-refused")["sts"]), 1, "AssumeRole requests once STS accepts the role again")
+
+
+@stub_check
+def bedrock_web_identity_base_credentials(lab):
+    """The gateway's own credential from a projected token file, as in production: the token is
+    exchanged at STS, and the customer's role is assumed with what came back."""
+    route = BEDROCK_ROUTES["bedrock"]
+    bedrock_call(lab, fixture("text", BEDROCK_MODEL), gateway=lab.web_identity_gateway).parsed()
+    sts = bedrock_upstream(lab)["sts"]
+    same([r["form"] for r in sts[:1]], [{
+        "Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15", "RoleArn": GATEWAY_ROLE,
+        "RoleSessionName": GATEWAY_SESSION, "WebIdentityToken": WEB_IDENTITY_TOKEN}], "AssumeRoleWithWebIdentity request")
+    expect("authorization" not in sts[0]["headers"], "the token exchange must not be signed")
+    same([r["form"]["Action"] for r in sts[1:]], ["AssumeRole"], "STS requests after the token exchange")
+    base = lab.stub.issued[-2]
+    same(base["Action"], "AssumeRoleWithWebIdentity", "what the gateway's own credential was issued for")
+    base_signed(sts[1], route["region"], base["AccessKeyId"], base["SecretAccessKey"], base["SessionToken"])
+
+
+@stub_check
+def bedrock_base_credential_failure_is_not_a_refused_credential(lab):
+    """STS refusing the gateway's own identity is the deployment's fault, not the customer's: it
+    must not read as that customer's credential being refused."""
+    refusal = stubs.sts_error("AccessDenied", "Not authorized to perform sts:AssumeRoleWithWebIdentity")
+    lab.stub.force(403, refusal, path=stubs.STS, action="AssumeRoleWithWebIdentity", times=20)
+    reply = bedrock_call(lab, fixture("text", BEDROCK_MODEL), route="bedrock-refused", gateway=lab.web_identity_gateway)
+    same(sorted(set(aws_requests(lab))), ["AssumeRoleWithWebIdentity"], "requests that reached AWS")
+    expect(500 <= reply.status <= 599, "a refused gateway identity must be a gateway-side failure, got %d" % reply.status)
+
+
+@stub_check
+def bedrock_credentials_are_not_recorded(lab):
+    """Neither the gateway's own credential, the ones STS issued, the caller secret nor a route's
+    external ID reaches the log store or the gateways' output, on success or on a refused role."""
+    for gateway in (lab.gateway, lab.web_identity_gateway):
+        reply = bedrock_call(lab, fixture("text", BEDROCK_MODEL), gateway=gateway)
+        row = lab.row(reply)
+        same([row["http_status"], row["error"], row["has_payload"]], [200, None, False], "request_logs row")
+    lab.stub.force(403, stubs.sts_error("AccessDenied", "Not authorized to perform sts:AssumeRole"),
+                   path=stubs.STS, action="AssumeRole")
+    reply = bedrock_call(lab, fixture("text", BEDROCK_MODEL), route="bedrock-refused")
+    same(lab.row(reply)["http_status"], reply.status, "request_logs row for the refused role")
+    lab.stub.reset()
+
+    issued = [c[key] for c in lab.stub.issued for key in ("SecretAccessKey", "SessionToken")]
+    expect(len(issued) >= 6, "STS issued fewer credentials than the calls above need")
+    markers = [GATEWAY_SECRET, BASE_SECRET_ACCESS_KEY, WEB_IDENTITY_TOKEN] + issued + [
+        route["externalId"] for route in BEDROCK_ROUTES.values() if "externalId" in route]
+    output = lab.output()
+    for marker in markers:
+        expect(marker not in output, "a credential appears in gateway output: %s..." % marker[:14])
+    pattern = "|".join(re.escape(marker) for marker in markers)
+    for table in ("request_logs", "request_log_payloads"):
+        same(lab.sql("SELECT count(*) FROM %s t WHERE to_jsonb(t)::text ~ '%s'" % (table, pattern)), "0",
+             table + " rows containing a credential")
+
+
 @stub_check
 def keys_are_not_recorded(lab):
     """The caller's key (raw or masked echo on 200 and 401) must never reach request_logs, request_log_payloads, or stdout."""
@@ -903,7 +1401,7 @@ def main():
     passed, failed, gaps = 0, 0, 0
     if args.record:
         os.makedirs(args.record, exist_ok=True)
-    with Lab(args.image, args.platform, args.keep, args.record) as lab:
+    with Lab(args.image, args.platform, args.keep, args.record, web_identity=not args.live) as lab:
         for check in checks:
             lab.stub.reset()
             lab.check = check.__name__
@@ -920,6 +1418,8 @@ def main():
                 print("PASS  %s" % check.__name__)
         if failed:
             print("---- gateway log (tail) ----\n" + lab.logs())
+            if lab.web_identity_gateway:
+                print("---- web identity gateway log (tail) ----\n" + lab.logs(gateway=lab.web_identity_gateway))
     print("conformance: %d passed, %d failed, %d known gaps" % (passed, failed, gaps))
     return 1 if failed or not passed else 0
 

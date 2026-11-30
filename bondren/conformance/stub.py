@@ -2,14 +2,20 @@
 """Stub provider upstream for the conformance kit.
 
 Answers the provider APIs the gateway calls (OpenAI Responses and embeddings, Anthropic Messages,
-Gemini's OpenAI-compatible chat completions) with canned provider-native replies, and keeps every
-request it receives in memory so a check can assert what the gateway built.
+Gemini's OpenAI-compatible chat completions, AWS STS and Bedrock Runtime Converse) with canned
+provider-native replies, and keeps every request it receives in memory so a check can assert what
+the gateway built.
 
 run.py starts it in-process. `python3 stub.py [PORT]` runs it alone for manual poking.
 """
+import datetime
+import hashlib
+import hmac
 import json
 import sys
 import threading
+import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TEXT_MARKER = "ordinary-text-marker"
@@ -38,11 +44,20 @@ GEMINI_USAGE = {
     "prompt_tokens_details": {"cached_tokens": 5000},
     "completion_tokens_details": {"reasoning_tokens": 340},
 }
+# Converse reports no reasoning token count.
+BEDROCK_USAGE = {
+    "inputTokens": 120, "outputTokens": 400, "totalTokens": 8520,
+    "cacheReadInputTokens": 5000, "cacheWriteInputTokens": 3000,
+    "cacheDetails": [{"ttl": "5m", "inputTokens": 2000}, {"ttl": "1h", "inputTokens": 1000}],
+}
+
+STS = "/sts"
+BEDROCK = "/bedrock"
 
 
 def has_tool_result(req):
     text = json.dumps(req)
-    return any(m in text for m in ('"tool_result"', '"function_call_output"', '"role": "tool"'))
+    return any(m in text for m in ('"tool_result"', '"function_call_output"', '"role": "tool"', '"toolResult"'))
 
 
 def openai_responses(req):
@@ -110,6 +125,63 @@ def gemini_chat_completions(req):
             "usage": GEMINI_USAGE}
 
 
+def bedrock_converse(req):
+    config = req.get("toolConfig") or {}
+    tools = [t["toolSpec"] for t in config.get("tools") or [] if "toolSpec" in t]
+    name = ((config.get("toolChoice") or {}).get("tool") or {}).get("name") or (tools[0]["name"] if tools else None)
+    content = [{"reasoningContent": {"reasoningText": {"text": ANTHROPIC_THINKING, "signature": ANTHROPIC_SIGNATURE}}}]
+    stop = "end_turn"
+    if name:
+        echo = CORRECTED_MARKER if has_tool_result(req) else TOOL_MARKER
+        content.append({"text": "Checking the supplied evidence."})
+        content.append({"toolUse": {"toolUseId": "tooluse_conformance", "name": name, "input": {"echo": echo}}})
+        stop = "tool_use"
+    elif ((req.get("outputConfig") or {}).get("textFormat") or {}).get("type") == "json_schema":
+        content.append({"text": json.dumps({"echo": STRUCTURED_MARKER})})
+    else:
+        content.append({"text": TEXT_MARKER})
+    return {"output": {"message": {"role": "assistant", "content": content}}, "stopReason": stop,
+            "usage": BEDROCK_USAGE, "metrics": {"latencyMs": 12}}
+
+
+STS_NAMESPACE = "https://sts.amazonaws.com/doc/2011-06-15/"
+
+
+def sts_error(code, message):
+    """An STS error body, for Stub.force."""
+    return ('<ErrorResponse xmlns="%s"><Error><Type>Sender</Type><Code>%s</Code><Message>%s</Message></Error>'
+            '<RequestId>conformance-request</RequestId></ErrorResponse>' % (STS_NAMESPACE, code, message))
+
+
+def sigv4(request):
+    """The parts of a request's SigV4 Authorization header, or None when it carries none."""
+    scheme, _, rest = request["headers"].get("authorization", "").partition(" ")
+    if scheme != "AWS4-HMAC-SHA256":
+        return None
+    fields = dict(part.strip().split("=", 1) for part in rest.split(","))
+    key_id, date, region, service, _ = fields["Credential"].split("/")
+    return {"key_id": key_id, "date": date, "region": region, "service": service,
+            "headers": fields["SignedHeaders"].split(";"), "signature": fields["Signature"]}
+
+
+def sigv4_signature(request, secret_access_key):
+    """The SigV4 signature the request must carry if it was signed with this secret key. The
+    canonical request is rebuilt from what arrived, as AWS does."""
+    signed = sigv4(request)
+    # Every service but S3 signs the path with each segment percent-encoded once more.
+    path = "/".join(urllib.parse.quote(segment, safe="-_.~") for segment in request["path"].split("/"))
+    canonical = "\n".join(["POST", path, request["query"]]
+                          + ["%s:%s" % (name, " ".join(request["headers"][name].split())) for name in signed["headers"]]
+                          + ["", ";".join(signed["headers"]), hashlib.sha256(request["raw"]).hexdigest()])
+    scope = "/".join((signed["date"], signed["region"], signed["service"], "aws4_request"))
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", request["headers"]["x-amz-date"], scope,
+                         hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + secret_access_key).encode()
+    for part in (signed["date"], signed["region"], signed["service"], "aws4_request", to_sign):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return key.hex()
+
+
 def embeddings(req):
     inputs = req.get("input") or []
     if isinstance(inputs, str):
@@ -135,8 +207,34 @@ class Stub:
     def __init__(self):
         self._lock = threading.Lock()
         self._requests = []
-        self._forced = None
+        self._forced = []
         self._server = None
+        # Every credential STS issued, for the life of the stub: the gateway caches them, so a
+        # later check can meet a credential issued during an earlier one.
+        self.issued = []
+
+    def _sts(self, form):
+        """AssumeRole and AssumeRoleWithWebIdentity: issue a fresh temporary credential and keep
+        what was asked for with it."""
+        action = form.get("Action")
+        if action not in ("AssumeRole", "AssumeRoleWithWebIdentity"):
+            return 400, sts_error("InvalidAction", "conformance stub: no answer for action %s" % action)
+        with self._lock:
+            issued = dict(form, AccessKeyId="ASIACONF%012d" % (len(self.issued) + 1),
+                          SecretAccessKey="stub-secret-key-" + uuid.uuid4().hex,
+                          SessionToken="stub-session-token-" + uuid.uuid4().hex * 4)
+            self.issued.append(issued)
+        expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+        session = "%s:%s" % ("AROACONFORMANCE", form.get("RoleSessionName"))
+        return 200, (
+            '<{a}Response xmlns="{ns}"><{a}Result><AssumedRoleUser><AssumedRoleId>{session}</AssumedRoleId>'
+            '<Arn>{arn}</Arn></AssumedRoleUser><Credentials><AccessKeyId>{AccessKeyId}</AccessKeyId>'
+            '<SecretAccessKey>{SecretAccessKey}</SecretAccessKey><SessionToken>{SessionToken}</SessionToken>'
+            '<Expiration>{expires}</Expiration></Credentials></{a}Result><ResponseMetadata>'
+            '<RequestId>conformance-request</RequestId></ResponseMetadata></{a}Response>'
+        ).format(a=action, ns=STS_NAMESPACE, session=session, expires=expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 arn=(form.get("RoleArn") or "").replace(":iam:", ":sts:").replace(":role/", ":assumed-role/"),
+                 **issued)
 
     def start(self, host="127.0.0.1", port=0):
         stub = self
@@ -154,23 +252,40 @@ class Stub:
                     body = json.loads(raw)
                 except ValueError:
                     body = None
-                path = self.path.split("?")[0]
+                path, _, query = self.path.partition("?")
+                request = {
+                    "path": path,
+                    "query": query,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                    "raw": raw,
+                }
+                if path.rstrip("/") == STS:
+                    # STS speaks the AWS query protocol: a form in, XML out.
+                    request["form"] = dict(urllib.parse.parse_qsl(raw.decode("utf-8", "replace")))
                 with stub._lock:
-                    stub._requests.append({
-                        "path": path,
-                        "headers": {k.lower(): v for k, v in self.headers.items()},
-                        "body": body,
-                    })
-                    forced, stub._forced = stub._forced, None
+                    stub._requests.append(request)
+                    forced = next((f for f in stub._forced if path.startswith(f["path"])
+                                   and f["action"] in (None, request.get("form", {}).get("Action"))), None)
+                    if forced:
+                        forced["times"] -= 1
+                        if not forced["times"]:
+                            stub._forced.remove(forced)
                 if forced:
-                    status, headers, reply = forced
+                    status, headers, reply = forced["status"], forced["headers"], forced["reply"]
+                elif "form" in request:
+                    status, reply = stub._sts(request["form"])
+                    headers = {}
                 elif path in ROUTES and isinstance(body, dict):
                     status, headers, reply = 200, {}, ROUTES[path](body)
+                elif path.startswith(BEDROCK + "/model/") and path.endswith("/converse") and isinstance(body, dict):
+                    status, headers, reply = 200, {}, bedrock_converse(body)
                 else:
                     status, headers, reply = 404, {}, {"error": {"message": "conformance stub: no answer for " + path}}
-                payload = json.dumps(reply).encode()
+                # A string is an STS reply, already XML.
+                payload = reply.encode() if isinstance(reply, str) else json.dumps(reply).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/xml" if isinstance(reply, str) else "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 for key, value in headers.items():
                     self.send_header(key, value)
@@ -195,12 +310,16 @@ class Stub:
     def reset(self):
         """Forget recorded requests and any pending forced reply."""
         with self._lock:
-            self._requests, self._forced = [], None
+            self._requests, self._forced = [], []
 
-    def force(self, status, reply, headers=None):
-        """Answer the next request with this status and JSON body instead of the canned reply."""
+    def force(self, status, reply, headers=None, path="", action=None, times=1):
+        """Answer the next request with this status and body instead of the canned reply: a JSON
+        body, or a string sent as XML. `path` limits it to requests whose path starts with it,
+        `action` to that STS action, and `times` keeps it for that many requests (a client that
+        retries asks again)."""
         with self._lock:
-            self._forced = (status, headers or {}, reply)
+            self._forced.append({"status": status, "headers": headers or {}, "reply": reply,
+                                 "path": path, "action": action, "times": times})
 
 
 if __name__ == "__main__":
