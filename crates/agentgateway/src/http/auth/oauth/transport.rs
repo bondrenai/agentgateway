@@ -20,8 +20,8 @@ use crate::http::oauth::{
 };
 use crate::http::{self, Body};
 use crate::json;
-use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::PolicyClient;
+use crate::proxy::{ProxyError, dtrace};
 use crate::telemetry::metrics::{OutboundCallKind, OutboundCallSubtype};
 use crate::types::agent::{BackendTrafficPolicy, SimpleBackendReference};
 
@@ -275,11 +275,32 @@ pub(super) async fn request_token(
 		.insert(BackendRequestTimeout(DEFAULT_TOKEN_ENDPOINT_TIMEOUT));
 
 	let started = Instant::now();
-	let resp = client
-		.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
-		.call_reference_with_policies(req, spec.target, spec.policies)
-		.await
-		.map_err(classify_token_endpoint_call_error)?;
+	// The exchange's bodies hold the subject token and the issued credential, so the call is
+	// kept out of any debug trace; the trace records only that it happened and its status.
+	let resp = dtrace::untraced(
+		client
+			.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
+			.call_reference_with_policies(req, spec.target, spec.policies),
+	)
+	.await;
+	dtrace::trace(|trace| {
+		let (severity, details) = match &resp {
+			Ok(resp) if resp.status().is_success() => (
+				dtrace::Severity::Info,
+				format!("token endpoint answered {}", resp.status()),
+			),
+			Ok(resp) => (
+				dtrace::Severity::Warn,
+				format!("token endpoint answered {}", resp.status()),
+			),
+			Err(_) => (
+				dtrace::Severity::Error,
+				"token endpoint call failed".to_string(),
+			),
+		};
+		trace.policy_event(severity, "oauth_token_exchange", details)
+	});
+	let resp = resp.map_err(classify_token_endpoint_call_error)?;
 
 	let status = resp.status();
 	let limit = http::response_buffer_limit(&resp);

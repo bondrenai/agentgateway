@@ -126,6 +126,23 @@ exchange, not that the caller may use the route. Add the header to
 `config.sensitiveHeaders` so its value is redacted wherever a log or trace
 expression reads request headers.
 
+## Debug traces and logs
+
+A debug trace (`POST /debug/trace` on the admin listener) of a request that
+exchanges a token records that the token endpoint was called and the status it
+answered, as an `oauth_token_exchange` policy event. It does not record the
+exchange request or response, their bodies or their headers: the request body
+is the subject token and the response body is the issued credential. Header
+values marked sensitive (`Authorization` and `config.sensitiveHeaders`) are
+shown as `<redacted>` in every snapshot of the request itself.
+
+TRACE-level logging is different. The outbound client logs every request it
+sends at TRACE (targets `agentgateway::client` and `upstream request`) with a
+buffered body printed in full, so the token request's subject token, assertion
+or client secret in a form body is written to the log. Headers marked sensitive
+print as `Sensitive`. Do not run TRACE logging in a deployment that uses
+identities.
+
 These fields are currently standalone-only; the Kubernetes controller and xDS
 protocol are unchanged. Focused tests live in the OAuth module and the expiring
 cache module. Run with the repository's Rust toolchain:
