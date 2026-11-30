@@ -11,7 +11,10 @@ use crate::{AIError, StreamingUsageGuard, parse, types};
 
 const ANTHROPIC_MIN_THINKING_BUDGET_TOKENS: u64 = 1024;
 
-fn cap_thinking_budget_to_max_tokens(budget_tokens: u64, max_tokens: usize) -> Option<u64> {
+pub(super) fn cap_thinking_budget_to_max_tokens(
+	budget_tokens: u64,
+	max_tokens: usize,
+) -> Option<u64> {
 	let max_tokens = u64::try_from(max_tokens).unwrap_or(u64::MAX);
 	if budget_tokens < ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
 		|| max_tokens <= ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
@@ -866,13 +869,17 @@ pub mod from_completions {
 			&& capabilities.legacy
 		{
 			(
-				super::cap_thinking_budget_to_max_tokens(budget_tokens, max_tokens)
-					.map(|budget_tokens| messages::ThinkingInput::Enabled { budget_tokens }),
+				super::cap_thinking_budget_to_max_tokens(budget_tokens, max_tokens).map(|budget_tokens| {
+					messages::ThinkingInput::Enabled {
+						budget_tokens,
+						display: None,
+					}
+				}),
 				None,
 			)
 		} else if (explicit_budget.is_some() || effort.is_some()) && capabilities.adaptive {
 			(
-				Some(messages::ThinkingInput::Adaptive {}),
+				Some(messages::ThinkingInput::Adaptive { display: None }),
 				Some(effort.unwrap_or(messages::ThinkingEffort::High)),
 			)
 		} else {
@@ -883,7 +890,10 @@ pub mod from_completions {
 					.and_then(|budget_tokens| {
 						super::cap_thinking_budget_to_max_tokens(budget_tokens, max_tokens)
 					})
-					.map(|budget_tokens| messages::ThinkingInput::Enabled { budget_tokens }),
+					.map(|budget_tokens| messages::ThinkingInput::Enabled {
+						budget_tokens,
+						display: None,
+					}),
 				None,
 			)
 		};

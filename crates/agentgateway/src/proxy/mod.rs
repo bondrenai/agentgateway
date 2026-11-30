@@ -107,7 +107,8 @@ impl ProxyError {
 			ProxyError::UpstreamCallFailed(_)
 			| ProxyError::UpstreamTCPCallFailed(_)
 			| ProxyError::BackendAuthenticationFailed(
-				http::auth::BackendAuthError::CredentialProvider(_),
+				http::auth::BackendAuthError::CredentialProvider(_)
+				| http::auth::BackendAuthError::Rejected(_),
 			)
 			| ProxyError::UpstreamTCPProxy(_) => ProxyResponseReason::UpstreamFailure,
 			ProxyError::RequestTimeout | ProxyError::UpstreamCallTimeout => ProxyResponseReason::Timeout,
@@ -489,6 +490,9 @@ impl ProxyError {
 			ProxyError::BackendAuthenticationFailed(ref error) => match error {
 				http::auth::BackendAuthError::Local(_) => StatusCode::INTERNAL_SERVER_ERROR,
 				http::auth::BackendAuthError::CredentialProvider(_) => StatusCode::BAD_GATEWAY,
+				// The backend credential itself was refused, as a 401 from the
+				// backend would report it.
+				http::auth::BackendAuthError::Rejected(_) => StatusCode::UNAUTHORIZED,
 			},
 			ProxyError::InvalidBackendType => StatusCode::INTERNAL_SERVER_ERROR,
 			ProxyError::ExtProc(_) => StatusCode::INTERNAL_SERVER_ERROR,

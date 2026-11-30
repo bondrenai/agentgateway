@@ -161,7 +161,7 @@ mod requests {
 		("image-url", &[ANTHROPIC]),
 		("image-inline", &[VERTEX_GEMINI]),
 		("image-file", &[VERTEX_GEMINI]),
-		("file-inline", &[ANTHROPIC, VERTEX_GEMINI]),
+		("file-inline", &[ANTHROPIC, BEDROCK, VERTEX_GEMINI]),
 		("file-uri", &[VERTEX_GEMINI]),
 		("structured-output", &[VERTEX_GEMINI]),
 		("multi-turn-tools", &[VERTEX_GEMINI]),
@@ -207,6 +207,7 @@ mod requests {
 		("cache_control_unsupported", &[COMPLETIONS, RESPONSES]),
 		("cache_control_dropped_server_tools", &[BEDROCK]),
 		("system_message_mid_conversation", &[BEDROCK]),
+		("document_inline", &[BEDROCK]),
 		("gpt_adaptive_thinking_with_tools", &[COMPLETIONS]),
 		("reasoning_unsupported_model", &[COMPLETIONS, RESPONSES]),
 		("reasoning_replay", &[BEDROCK, COMPLETIONS, RESPONSES]),
@@ -1082,6 +1083,10 @@ mod responses {
 		("response/detect/bedrock-invoke.bin", BEDROCK_TO_DETECT),
 		(
 			"response/detect/bedrock-invoke-anthropic.bin",
+			BEDROCK_TO_DETECT,
+		),
+		(
+			"response/detect/bedrock-invoke-openai.bin",
 			BEDROCK_TO_DETECT,
 		),
 		("response/detect/bedrock-basic.bin", BEDROCK_TO_DETECT),

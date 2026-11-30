@@ -126,6 +126,86 @@ fn test_extract_beta_headers_variants() {
 	assert!(helpers::extract_beta_headers(&headers).unwrap().is_none());
 }
 
+// The betas Claude Code sends to a first-party gateway. Bedrock rejects the last three: the gateway
+// maps advanced-tool-use to Bedrock's betas and, with an allowlist, drops the other two.
+const CLAUDE_CODE_BETAS: &str = "claude-code-20250219,context-1m-2025-08-07,\
+	interleaved-thinking-2025-05-14,advanced-tool-use-2025-11-20,extended-cache-ttl-2025-04-11,\
+	prompt-caching-scope-2026-01-05";
+
+fn native_beta_header(value: &str, allowlist: Option<&[String]>) -> Option<String> {
+	let mut headers = HeaderMap::new();
+	headers.insert("anthropic-beta", value.parse().unwrap());
+	helpers::filter_native_beta_header_with(&mut headers, allowlist).unwrap();
+	assert!(headers.get_all("anthropic-beta").iter().count() <= 1);
+	headers
+		.get("anthropic-beta")
+		.map(|v| v.to_str().unwrap().to_string())
+}
+
+#[test]
+fn test_native_beta_header_allowlist() {
+	let allowlist: Vec<String> = helpers::DEFAULT_ALLOWED_BETA_HEADERS
+		.iter()
+		.map(ToString::to_string)
+		.collect();
+	assert_eq!(
+		native_beta_header(CLAUDE_CODE_BETAS, Some(&allowlist)).as_deref(),
+		Some(
+			"claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,\
+			 tool-search-tool-2025-10-19,tool-examples-2025-10-29"
+		)
+	);
+	// The mapped betas collapse into the Bedrock ones the client also sent.
+	assert_eq!(
+		native_beta_header(
+			"tool-search-tool-2025-10-19,advanced-tool-use-2025-11-20",
+			Some(&allowlist)
+		)
+		.as_deref(),
+		Some("tool-search-tool-2025-10-19,tool-examples-2025-10-29")
+	);
+	assert_eq!(
+		native_beta_header(
+			"oauth-2025-04-20,prompt-caching-scope-2026-01-05",
+			Some(&allowlist)
+		),
+		None
+	);
+}
+
+#[test]
+fn test_native_beta_header_passthrough() {
+	assert_eq!(
+		native_beta_header(&format!("oauth-2025-04-20,{CLAUDE_CODE_BETAS}"), None).as_deref(),
+		Some(
+			"claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,\
+			 tool-search-tool-2025-10-19,tool-examples-2025-10-29,extended-cache-ttl-2025-04-11,\
+			 prompt-caching-scope-2026-01-05"
+		)
+	);
+}
+
+#[test]
+fn test_converse_drops_betas_it_rejects() {
+	let mut headers = HeaderMap::new();
+	headers.insert(
+		"anthropic-beta",
+		format!("{CLAUDE_CODE_BETAS},compact-2026-09-04,thinking-display-updates-2026-08-18")
+			.parse()
+			.unwrap(),
+	);
+	assert_eq!(
+		helpers::extract_beta_headers(&headers).unwrap().unwrap(),
+		vec![
+			json!("claude-code-20250219"),
+			json!("context-1m-2025-08-07"),
+			json!("interleaved-thinking-2025-05-14"),
+			json!("tool-examples-2025-10-29"),
+			json!("thinking-display-updates-2026-08-18"),
+		]
+	);
+}
+
 #[test]
 fn test_metadata_from_header() {
 	let provider = Provider {
@@ -272,7 +352,7 @@ fn test_explicit_empty_output_config_is_preserved() {
 		top_p: Some(0.8),
 		tools: None,
 		tool_choice: None,
-		thinking: Some(messages::typed::ThinkingInput::Adaptive {}),
+		thinking: Some(messages::typed::ThinkingInput::Adaptive { display: None }),
 		output_config: Some(messages::typed::OutputConfig {
 			effort: None,
 			format: None,
@@ -307,51 +387,66 @@ fn test_thinking_and_output_config_are_both_passed_through() {
 		endpoint_preference: Default::default(),
 	};
 
-	let req = messages::typed::Request {
-		model: "anthropic.claude-3-sonnet".to_string(),
-		messages: vec![messages::typed::Message {
-			role: messages::typed::Role::User,
-			content: vec![messages::typed::ContentBlock::Text(
-				messages::typed::ContentTextBlock {
-					text: "Hello".to_string(),
-					citations: None,
-					cache_control: None,
-				},
-			)],
-		}],
-		max_tokens: 100,
-		metadata: None,
-		system: None,
-		stop_sequences: vec![],
-		stream: false,
-		temperature: None,
-		top_k: None,
-		top_p: None,
-		tools: None,
-		tool_choice: None,
-		thinking: Some(messages::typed::ThinkingInput::Enabled {
-			budget_tokens: 1024,
-		}),
-		output_config: Some(messages::typed::OutputConfig {
-			effort: Some(messages::typed::ThinkingEffort::High),
-			format: None,
-		}),
-		cache_control: None,
-	};
+	let catalog = crate::model_catalog::TestCatalog::new([(
+		"anthropic.claude-3-sonnet",
+		&[crate::model_catalog::tags::ADAPTIVE_THINKING][..],
+	)]);
+	for adaptive in [false, true] {
+		let req = messages::typed::Request {
+			model: "anthropic.claude-3-sonnet".to_string(),
+			messages: vec![messages::typed::Message {
+				role: messages::typed::Role::User,
+				content: vec![messages::typed::ContentBlock::Text(
+					messages::typed::ContentTextBlock {
+						text: "Hello".to_string(),
+						citations: None,
+						cache_control: None,
+					},
+				)],
+			}],
+			max_tokens: 100,
+			metadata: None,
+			system: None,
+			stop_sequences: vec![],
+			stream: false,
+			temperature: None,
+			top_k: None,
+			top_p: None,
+			tools: None,
+			tool_choice: None,
+			thinking: Some(messages::typed::ThinkingInput::Enabled {
+				budget_tokens: 1024,
+				display: Some("omitted".into()),
+			}),
+			output_config: Some(messages::typed::OutputConfig {
+				effort: Some(messages::typed::ThinkingEffort::High),
+				format: None,
+			}),
+			cache_control: None,
+		};
 
-	let (out, _) = super::from_messages::translate_internal(req, &provider, None, None).unwrap();
-	assert_eq!(
-		out.additional_model_request_fields,
-		Some(json!({
-			"thinking": {
-				"type": "enabled",
-				"budget_tokens": 1024
-			},
-			"output_config": {
-				"effort": "high"
-			}
-		}))
-	);
+		let (out, _) = super::from_messages::translate_internal(
+			req,
+			&provider,
+			None,
+			if adaptive { Some(&catalog) } else { None },
+		)
+		.unwrap();
+		let thinking = if adaptive {
+			json!({"type": "adaptive", "display": "omitted"})
+		} else {
+			json!({"type": "enabled", "budget_tokens": 1024, "display": "omitted"})
+		};
+		assert_eq!(
+			out.additional_model_request_fields,
+			Some(json!({
+				"thinking": thinking,
+				"output_config": {
+					"effort": "high"
+				}
+			}))
+		);
+	}
 }
 
 #[test]
@@ -403,7 +498,7 @@ fn test_adaptive_thinking_preserves_sampling_and_tool_choice() {
 			name: "lookup".to_string(),
 			disable_parallel_tool_use: None,
 		}),
-		thinking: Some(messages::typed::ThinkingInput::Adaptive {}),
+		thinking: Some(messages::typed::ThinkingInput::Adaptive { display: None }),
 		output_config: None,
 		cache_control: None,
 	};
@@ -525,6 +620,7 @@ fn enabled_thinking_request_with_tool_choice(
 		tool_choice,
 		thinking: Some(messages::typed::ThinkingInput::Enabled {
 			budget_tokens: 1024,
+			display: None,
 		}),
 		output_config: None,
 		cache_control: None,
@@ -857,7 +953,7 @@ fn test_completions_reasoning_effort_maps_to_enabled_thinking_budget() {
 		stream: None,
 		temperature: None,
 		top_p: None,
-		max_completion_tokens: Some(64),
+		max_completion_tokens: Some(16384),
 		stop: None,
 		tools: None,
 		tool_choice: None,
@@ -934,7 +1030,7 @@ fn test_completions_explicit_thinking_budget_forces_enabled_thinking() {
 		stream: None,
 		temperature: None,
 		top_p: None,
-		max_completion_tokens: Some(64),
+		max_completion_tokens: Some(16384),
 		stop: None,
 		tools: None,
 		tool_choice: None,
@@ -1047,7 +1143,7 @@ fn test_responses_reasoning_effort_maps_to_enabled_thinking_budget() {
 
 	let req: types::responses::Request = serde_json::from_value(json!({
 		"model": "gpt-5",
-		"max_output_tokens": 64,
+		"max_output_tokens": 16384,
 		"input": "Classify the intent.",
 		"reasoning": {
 			"effort": "high"
@@ -1083,7 +1179,7 @@ fn test_responses_explicit_thinking_budget_forces_enabled_thinking() {
 
 	let req: types::responses::Request = serde_json::from_value(json!({
 		"model": "gpt-5",
-		"max_output_tokens": 64,
+		"max_output_tokens": 16384,
 		"input": "Classify the intent.",
 		"reasoning": {
 			"effort": "high"
@@ -1122,7 +1218,7 @@ fn test_responses_vendor_extension_thinking_budget_forces_enabled_thinking() {
 
 	let req: types::responses::Request = serde_json::from_value(json!({
 		"model": "gpt-5",
-		"max_output_tokens": 64,
+		"max_output_tokens": 16384,
 		"input": "Classify the intent.",
 		"vendor_extensions": {
 			"thinking_budget_tokens": 3072
@@ -1142,6 +1238,287 @@ fn test_responses_vendor_extension_thinking_budget_forces_enabled_thinking() {
 				"type": "enabled",
 				"budget_tokens": 3072
 			}
+		})
+	);
+}
+
+// Bedrock rejects a thinking budget that is not below max_tokens, and one under 1024 tokens.
+#[test]
+fn test_thinking_budget_stays_below_max_tokens() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let enabled =
+		|budget_tokens: u64| json!({"thinking": {"type": "enabled", "budget_tokens": budget_tokens}});
+	// Effort high asks for 4096 tokens.
+	let cases = [
+		(Some(16000), enabled(4096)),
+		(Some(4097), enabled(4096)),
+		(Some(4096), enabled(4095)),
+		(Some(2048), enabled(2047)),
+		(Some(1025), enabled(1024)),
+		// No budget of at least 1024 tokens fits: thinking stays off.
+		(Some(1024), serde_json::Value::Null),
+		(Some(64), serde_json::Value::Null),
+		// The default max_tokens is 4096.
+		(None, enabled(4095)),
+	];
+	for (max_tokens, expected) in cases {
+		let mut responses = json!({
+			"model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+			"input": "Classify the intent.",
+			"reasoning": {"effort": "high"}
+		});
+		let mut completions = json!({
+			"model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+			"messages": [{"role": "user", "content": "Classify the intent."}],
+			"reasoning_effort": "high"
+		});
+		if let Some(max_tokens) = max_tokens {
+			responses["max_output_tokens"] = json!(max_tokens);
+			completions["max_completion_tokens"] = json!(max_tokens);
+		}
+
+		let req: types::responses::Request = serde_json::from_value(responses).unwrap();
+		let translated = super::from_responses::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["additionalModelRequestFields"], expected,
+			"responses, max_output_tokens {max_tokens:?}"
+		);
+
+		let req: types::completions::Request = serde_json::from_value(completions).unwrap();
+		let translated = super::from_completions::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["additionalModelRequestFields"], expected,
+			"completions, max_completion_tokens {max_tokens:?}"
+		);
+	}
+}
+
+#[test]
+fn test_explicit_thinking_budget_stays_below_max_tokens() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let model = "anthropic.claude-haiku-4-5-20251001-v1:0";
+	let catalog = crate::model_catalog::TestCatalog::new([(
+		model,
+		&[crate::model_catalog::tags::LEGACY_THINKING][..],
+	)]);
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": model,
+		"max_output_tokens": 2048,
+		"input": "Classify the intent.",
+		"vendor_extensions": {"thinking_budget_tokens": 3072}
+	}))
+	.unwrap();
+	// With and without the catalog entry that marks the model as budget based.
+	for catalog in [
+		None,
+		Some(&catalog as &dyn crate::model_catalog::ModelCatalogHandle),
+	] {
+		let translated = super::from_responses::translate(&req, &provider, None, None, catalog)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["additionalModelRequestFields"],
+			json!({"thinking": {"type": "enabled", "budget_tokens": 2047}})
+		);
+		assert_eq!(translated["inferenceConfig"]["maxTokens"], 2048);
+	}
+}
+
+// Bedrock rejects a thinking budget when the tool choice forces tool use.
+#[test]
+fn test_forced_tool_choice_leaves_budget_thinking_off() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let model = "anthropic.claude-haiku-4-5-20251001-v1:0";
+	let enabled = json!({"thinking": {"type": "enabled", "budget_tokens": 4096}});
+	let forced = json!({"tool": {"name": "lookup"}});
+	let parameters = json!({"type": "object", "properties": {"q": {"type": "string"}}});
+
+	// (Responses tool_choice, Completions tool_choice, toolChoice sent, thinking sent)
+	let cases = [
+		(
+			json!({"type": "function", "name": "lookup"}),
+			json!({"type": "function", "function": {"name": "lookup"}}),
+			forced.clone(),
+			serde_json::Value::Null,
+		),
+		(
+			json!("required"),
+			json!("required"),
+			json!({"any": {}}),
+			serde_json::Value::Null,
+		),
+		(
+			json!("auto"),
+			json!("auto"),
+			json!({"auto": {}}),
+			enabled.clone(),
+		),
+		(
+			json!("none"),
+			json!("none"),
+			serde_json::Value::Null,
+			enabled.clone(),
+		),
+		(
+			serde_json::Value::Null,
+			serde_json::Value::Null,
+			serde_json::Value::Null,
+			enabled.clone(),
+		),
+	];
+	for (responses_choice, completions_choice, tool_choice, thinking) in cases {
+		let mut responses = json!({
+			"model": model,
+			"max_output_tokens": 16000,
+			"input": "Look it up.",
+			"reasoning": {"effort": "high"},
+			"tools": [{"type": "function", "name": "lookup", "parameters": parameters}]
+		});
+		let mut completions = json!({
+			"model": model,
+			"max_completion_tokens": 16000,
+			"messages": [{"role": "user", "content": "Look it up."}],
+			"reasoning_effort": "high",
+			"tools": [{"type": "function", "function": {"name": "lookup", "parameters": parameters}}]
+		});
+		if !responses_choice.is_null() {
+			responses["tool_choice"] = responses_choice.clone();
+			completions["tool_choice"] = completions_choice;
+		}
+
+		let req: types::responses::Request = serde_json::from_value(responses).unwrap();
+		let translated = super::from_responses::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["toolConfig"]["toolChoice"], tool_choice,
+			"responses {responses_choice}"
+		);
+		assert_eq!(
+			translated["additionalModelRequestFields"], thinking,
+			"responses {responses_choice}"
+		);
+
+		let req: types::completions::Request = serde_json::from_value(completions).unwrap();
+		let translated = super::from_completions::translate(&req, &provider, None, None, None)
+			.unwrap()
+			.body;
+		let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+		assert_eq!(
+			translated["toolConfig"]["toolChoice"], tool_choice,
+			"completions {responses_choice}"
+		);
+		assert_eq!(
+			translated["additionalModelRequestFields"], thinking,
+			"completions {responses_choice}"
+		);
+	}
+
+	// Adaptive thinking is accepted with forced tool use, so it is still sent.
+	let catalog = crate::model_catalog::TestCatalog::new([(
+		model,
+		&[crate::model_catalog::tags::ADAPTIVE_THINKING][..],
+	)]);
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": model,
+		"input": "Look it up.",
+		"reasoning": {"effort": "high"},
+		"tools": [{"type": "function", "name": "lookup", "parameters": parameters}],
+		"tool_choice": {"type": "function", "name": "lookup"}
+	}))
+	.unwrap();
+	let translated = super::from_responses::translate(&req, &provider, None, None, Some(&catalog))
+		.unwrap()
+		.body;
+	let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+	assert_eq!(translated["toolConfig"]["toolChoice"], forced);
+	assert_eq!(
+		translated["additionalModelRequestFields"],
+		json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
+	);
+}
+
+#[test]
+fn test_responses_replay_drops_reasoning_without_signature() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+
+	// Signed reasoning travels in encrypted_content. Reasoning text without it, and reasoning
+	// another provider encrypted, carry no signature Bedrock accepts.
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+		"input": [
+			{"role": "user", "content": "Weather?"},
+			{
+				"type": "reasoning",
+				"id": "rs_unsigned",
+				"summary": [],
+				"content": [{"type": "reasoning_text", "text": "No signature."}]
+			},
+			{
+				"type": "reasoning",
+				"id": "rs_other_provider",
+				"summary": [],
+				"encrypted_content": "gAAAAABopaque-reasoning-from-another-provider"
+			},
+			{
+				"type": "reasoning",
+				"id": "rs_signed",
+				"summary": [],
+				"content": [{"type": "reasoning_text", "text": "Let me check."}],
+				"encrypted_content": "[{\"type\":\"thinking\",\"thinking\":\"Let me check.\",\"signature\":\"SIG-xyz==\"}]"
+			},
+			{"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+			{"type": "function_call_output", "call_id": "call_1", "output": "sunny"}
+		],
+		"tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
+	}))
+	.expect("valid responses request");
+
+	let translated = super::from_responses::translate(&req, &provider, None, None, None)
+		.unwrap()
+		.body;
+	let translated: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+
+	assert_eq!(
+		translated["messages"][1],
+		json!({
+			"role": "assistant",
+			"content": [
+				{"reasoningContent": {"reasoningText": {"text": "Let me check.", "signature": "SIG-xyz=="}}},
+				{"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {}}}
+			]
 		})
 	);
 }
@@ -1477,6 +1854,53 @@ fn test_embeddings_response_translation_nova() {
 	);
 	assert_eq!(openai_resp["usage"]["prompt_tokens"], 7);
 	assert_eq!(openai_resp["usage"]["total_tokens"], 7);
+}
+
+#[test]
+fn test_messages_cache_creation_has_both_ttl_counts() {
+	for (details, expected) in [
+		(json!([]), serde_json::Value::Null),
+		(
+			json!([{"ttl": "5m", "inputTokens": 12}]),
+			json!({"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 0}),
+		),
+		(
+			json!([{"ttl": "1h", "inputTokens": 7}]),
+			json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 7}),
+		),
+		(
+			json!([{"ttl": "5m", "inputTokens": 12}, {"ttl": "1h", "inputTokens": 7}]),
+			json!({"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 7}),
+		),
+		(
+			json!([{"ttl": "5m", "inputTokens": 0}]),
+			json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}),
+		),
+	] {
+		let usage = serde_json::from_value(json!({
+			"inputTokens": 3, "outputTokens": 1, "totalTokens": 4,
+			"cacheDetails": details,
+		}))
+		.unwrap();
+		assert_eq!(
+			serde_json::to_value(helpers::cache_creation(&usage)).unwrap(),
+			expected
+		);
+	}
+}
+
+#[test]
+fn test_messages_error_translation_has_error_discriminator() {
+	let translated =
+		from_messages::translate_error(&Bytes::from_static(br#"{"message":"Model not found"}"#))
+			.unwrap();
+	assert_eq!(
+		serde_json::from_slice::<serde_json::Value>(&translated).unwrap(),
+		json!({
+			"type": "error",
+			"error": {"type": "invalid_request_error", "message": "Model not found"},
+		})
+	);
 }
 
 #[test]

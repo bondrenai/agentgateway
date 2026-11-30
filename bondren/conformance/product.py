@@ -13,7 +13,12 @@ class ContractError(Exception):
 
 
 class OutputLimit(ContractError):
-    """The reply stopped at max_output_tokens: the product keeps the usage and drops the output."""
+    """The reply stopped at the output limit: the product keeps the usage and drops the output."""
+
+
+# The Responses API names the reason max_output_tokens. A reply converted from Bedrock Converse
+# says max_tokens, and the product reads both.
+OUTPUT_LIMIT_REASONS = ("max_output_tokens", "max_tokens")
 
 
 def _object(raw):
@@ -160,8 +165,8 @@ def parse_reply(raw):
         raise ContractError("reply has no status")
     details = reply.get("incomplete_details")
     if status == "incomplete" and reply.get("error") is None:
-        if isinstance(details, dict) and details.get("reason") == "max_output_tokens":
-            raise OutputLimit("reply stopped at max_output_tokens")
+        if isinstance(details, dict) and details.get("reason") in OUTPUT_LIMIT_REASONS:
+            raise OutputLimit("reply stopped at the output limit")
     if status != "completed" or reply.get("error") is not None or details is not None:
         raise ContractError("reply status is %r" % status)
     if not isinstance(reply.get("id"), str) or not reply["id"].strip():

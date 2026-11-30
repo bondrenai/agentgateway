@@ -31,6 +31,8 @@ fn reasoning_fields(
 	explicit_budget: Option<u64>,
 	effort: Option<serde_json::Value>,
 	anthropic_effort: Option<messages::typed::ThinkingEffort>,
+	max_tokens: usize,
+	forced_tool_use: bool,
 ) -> Result<(Option<serde_json::Value>, bool), AIError> {
 	let target_model = model.to_ascii_lowercase();
 	let fields = if target_model.contains("gpt-oss") || target_model.contains("deepseek") {
@@ -57,6 +59,8 @@ fn reasoning_fields(
 			catalog,
 			explicit_budget,
 			anthropic_effort,
+			max_tokens,
+			forced_tool_use,
 		));
 	};
 	Ok((fields, false))
@@ -67,19 +71,13 @@ fn anthropic_reasoning_fields(
 	catalog: crate::model_catalog::Catalog<'_>,
 	explicit_budget: Option<u64>,
 	effort: Option<messages::typed::ThinkingEffort>,
+	max_tokens: usize,
+	forced_tool_use: bool,
 ) -> (Option<serde_json::Value>, bool) {
 	let capabilities = crate::model_catalog::anthropic_thinking_capabilities(model, catalog);
-	if let Some(budget_tokens) = explicit_budget
-		&& capabilities.legacy
-	{
-		return (
-			Some(serde_json::json!({
-				"thinking": { "type": "enabled", "budget_tokens": budget_tokens }
-			})),
-			true,
-		);
-	}
-	if (explicit_budget.is_some() || effort.is_some()) && capabilities.adaptive {
+	let budget_tokens = if explicit_budget.is_some() && capabilities.legacy {
+		explicit_budget
+	} else if (explicit_budget.is_some() || effort.is_some()) && capabilities.adaptive {
 		return (
 			Some(serde_json::json!({
 				"thinking": { "type": "adaptive" },
@@ -87,9 +85,18 @@ fn anthropic_reasoning_fields(
 			})),
 			false,
 		);
-	}
-	let budget_tokens =
-		explicit_budget.or_else(|| effort.map(crate::types::thinking_budget_for_anthropic_effort));
+	} else {
+		explicit_budget.or_else(|| effort.map(crate::types::thinking_budget_for_anthropic_effort))
+	};
+	// Bedrock rejects a thinking budget next to a tool choice that forces tool use. The tool call
+	// was asked for outright, so thinking gives way. Adaptive thinking is accepted with one.
+	// Bedrock also rejects a budget that is not below max_tokens. One that cannot fit leaves
+	// thinking off, as in the Anthropic conversions.
+	let budget_tokens = budget_tokens
+		.filter(|_| !forced_tool_use)
+		.and_then(|budget_tokens| {
+			super::messages::cap_thinking_budget_to_max_tokens(budget_tokens, max_tokens)
+		});
 	(
 		budget_tokens.map(|budget_tokens| {
 			serde_json::json!({
@@ -97,6 +104,14 @@ fn anthropic_reasoning_fields(
 			})
 		}),
 		budget_tokens.is_some(),
+	)
+}
+
+/// Whether the tool choice makes the model call a tool, rather than leaving it the decision.
+fn forces_tool_use(tool_config: Option<&bedrock::ToolConfiguration>) -> bool {
+	matches!(
+		tool_config.and_then(|config| config.tool_choice.as_ref()),
+		Some(bedrock::ToolChoice::Any {} | bedrock::ToolChoice::Tool { .. })
 	)
 }
 
@@ -678,9 +693,11 @@ pub mod from_embeddings {
 }
 
 pub mod from_completions {
-	use std::collections::HashMap;
+	use std::cell::RefCell;
+	use std::collections::{HashMap, HashSet};
 	use std::time::Instant;
 
+	use agent_core::strng;
 	use agent_http::Body;
 	use bytes::Bytes;
 	use itertools::Itertools;
@@ -689,6 +706,7 @@ pub mod from_completions {
 
 	use super::helpers;
 	use crate::bedrock::Provider;
+	use crate::conversion::completions::parse_data_url;
 	use crate::types::ResponseType;
 	use crate::types::completions::typed::UsagePromptDetails;
 	use crate::{AIError, StreamingUsageGuard, json, logged_response_parsing, parse, types};
@@ -711,6 +729,7 @@ pub mod from_completions {
 	fn text_blocks_from_user_content(
 		content: &completions::RequestUserMessageContent,
 		cache_points_used: &mut usize,
+		used_doc_names: &RefCell<HashSet<String>>,
 	) -> Result<Vec<bedrock::ContentBlock>, AIError> {
 		let mut out = Vec::new();
 		match content {
@@ -736,8 +755,54 @@ pub mod from_completions {
 								cache_points_used,
 							);
 						},
-						completions::RequestUserMessageContentPart::InputAudio(_)
-						| completions::RequestUserMessageContentPart::File(_) => {},
+						completions::RequestUserMessageContentPart::File(file) => {
+							let file_data = file.file.file_data.as_deref().unwrap_or_default();
+							let Some((media_type, data)) = parse_data_url(file_data) else {
+								if let Some(file_id) = file.file.file_id.as_deref() {
+									return Err(AIError::UnsupportedConversion(strng::new(format!(
+										"bedrock path cannot resolve OpenAI file_id ({file_id}); send file.file_data as an inline data: URI"
+									))));
+								}
+								return Err(AIError::UnsupportedConversion(strng::literal!(
+									"file content part requires file.file_data as an inline base64 data: URI"
+								)));
+							};
+							let format = super::from_responses::derive_doc_format(
+								Some(media_type),
+								file.file.filename.as_deref(),
+							)?;
+							// Bedrock requires document names to be unique within a request; track
+							// names already used so repeated filenames (or missing ones) get a
+							// numeric suffix.
+							let mut name =
+								super::from_responses::sanitize_doc_name(file.file.filename.as_deref());
+							{
+								let mut used = used_doc_names.borrow_mut();
+								if !used.insert(name.clone()) {
+									let mut i = 2;
+									name = loop {
+										let candidate = format!("{name} [{i}]");
+										if used.insert(candidate.clone()) {
+											break candidate;
+										}
+										i += 1;
+									};
+								}
+							}
+							out.push(bedrock::ContentBlock::Document(bedrock::DocumentBlock {
+								format: format.to_string(),
+								name,
+								source: bedrock::DocumentSource {
+									bytes: data.to_string(),
+								},
+							}));
+							helpers::maybe_insert_cache_point(
+								&mut out,
+								file.prompt_cache_breakpoint.as_ref(),
+								cache_points_used,
+							);
+						},
+						completions::RequestUserMessageContentPart::InputAudio(_) => {},
 					}
 				}
 			},
@@ -961,6 +1026,7 @@ pub mod from_completions {
 			}
 		}
 		let mut cache_points_used = 0;
+		let used_doc_names = RefCell::new(HashSet::<String>::new());
 		let has_explicit_system_cache = system_parts.iter().any(|(_, marked)| marked.is_some());
 		let system_content = if system_parts.is_empty() {
 			None
@@ -1036,7 +1102,8 @@ pub mod from_completions {
 			let msg = match msg {
 				completions::RequestMessage::System(_) | completions::RequestMessage::Developer(_) => None,
 				completions::RequestMessage::User(user) => {
-					let content = text_blocks_from_user_content(&user.content, &mut cache_points_used)?;
+					let content =
+						text_blocks_from_user_content(&user.content, &mut cache_points_used, &used_doc_names)?;
 					(!content.is_empty()).then_some(bedrock::Message {
 						role: bedrock::Role::User,
 						content,
@@ -1106,6 +1173,8 @@ pub mod from_completions {
 				.as_ref()
 				.map(|effort| serde_json::json!(effort)),
 			effort,
+			inference_config.max_tokens,
+			super::forces_tool_use(tool_config.as_ref()),
 		)?;
 		// Anthropic manual thinking is incompatible with custom sampling parameters.
 		if !manual_thinking && let Some(top_k) = top_k {
@@ -1490,6 +1559,7 @@ pub mod from_completions {
 }
 
 pub mod from_messages {
+	use std::cell::RefCell;
 	use std::collections::{HashMap, HashSet};
 	use std::time::Instant;
 
@@ -1534,11 +1604,11 @@ pub mod from_messages {
 		catalog: crate::model_catalog::Catalog<'_>,
 	) -> Result<(bedrock::ConverseRequest, super::BedrockToolNameMap), AIError> {
 		let capabilities = crate::model_catalog::anthropic_thinking_capabilities(&req.model, catalog);
-		if matches!(req.thinking, Some(messages::ThinkingInput::Enabled { .. }))
-			&& capabilities.adaptive
+		if capabilities.adaptive
 			&& !capabilities.legacy
+			&& let Some(messages::ThinkingInput::Enabled { display, .. }) = req.thinking
 		{
-			req.thinking = Some(messages::ThinkingInput::Adaptive {});
+			req.thinking = Some(messages::ThinkingInput::Adaptive { display });
 			req
 				.output_config
 				.get_or_insert_default()
@@ -1560,6 +1630,7 @@ pub mod from_messages {
 			}
 		}
 		let mut cache_points_used = 0;
+		let used_doc_names = RefCell::new(HashSet::<String>::new());
 		// Converse placement note (AWS docs):
 		// - Anthropic-specific params are sent via additionalModelRequestFields for Converse:
 		//   https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference-call.html
@@ -1856,6 +1927,7 @@ pub mod from_messages {
 							cache_control.or(nested_cache_control),
 						)
 					},
+					messages::ContentBlock::Thinking { signature, .. } if signature.is_empty() => continue,
 					messages::ContentBlock::Thinking {
 						thinking,
 						signature,
@@ -1863,7 +1935,7 @@ pub mod from_messages {
 						bedrock::ContentBlock::ReasoningContent(bedrock::ReasoningContentBlock::Structured {
 							reasoning_text: bedrock::ReasoningText {
 								text: thinking,
-								signature: Some(signature).filter(|s| !s.is_empty()),
+								signature: Some(signature),
 							},
 						}),
 						None,
@@ -1875,10 +1947,61 @@ pub mod from_messages {
 						None,
 					),
 					messages::ContentBlock::Document(messages::ContentDocumentBlock {
+						source,
 						cache_control,
+						title,
 						..
-					})
-					| messages::ContentBlock::SearchResult(messages::ContentSearchResultBlock {
+					}) => {
+						let base64_source = (source.get("type").and_then(|v| v.as_str()) == Some("base64"))
+							.then(|| {
+								let media_type = source.get("media_type").and_then(|v| v.as_str())?;
+								let data = source.get("data").and_then(|v| v.as_str())?;
+								Some((media_type, data))
+							})
+							.flatten();
+						let Some((media_type, data)) = base64_source else {
+							// Other document source types (text, url, content) aren't supported by
+							// Bedrock Converse. Keep the breakpoint on the retained prefix when dropping.
+							helpers::insert_cache_point_on_retained_prefix(
+								&mut content,
+								&mut messages,
+								system_content.as_mut(),
+								cache_control.as_ref(),
+								&mut cache_points_used,
+							);
+							continue;
+						};
+						let format =
+							super::from_responses::derive_doc_format(Some(media_type), title.as_deref())?;
+						// Bedrock requires document names to be unique within a request; track
+						// names already used so repeated titles (or missing ones) get a numeric
+						// suffix.
+						let mut name = super::from_responses::sanitize_doc_name(title.as_deref());
+						{
+							let mut used = used_doc_names.borrow_mut();
+							if !used.insert(name.clone()) {
+								let mut i = 2;
+								name = loop {
+									let candidate = format!("{name} [{i}]");
+									if used.insert(candidate.clone()) {
+										break candidate;
+									}
+									i += 1;
+								};
+							}
+						}
+						(
+							bedrock::ContentBlock::Document(bedrock::DocumentBlock {
+								format: format.to_string(),
+								name,
+								source: bedrock::DocumentSource {
+									bytes: data.to_string(),
+								},
+							}),
+							cache_control,
+						)
+					},
+					messages::ContentBlock::SearchResult(messages::ContentSearchResultBlock {
 						cache_control,
 						..
 					})
@@ -1965,18 +2088,33 @@ pub mod from_messages {
 
 		// Build Anthropic model-specific fields under Converse's additionalModelRequestFields.
 		let mut additional_fields = requested_thinking.map(|thinking| {
-			let thinking_json = match thinking {
-				messages::ThinkingInput::Enabled { budget_tokens } => serde_json::json!({
-					"type": "enabled",
-					"budget_tokens": budget_tokens
-				}),
-				messages::ThinkingInput::Disabled {} => serde_json::json!({
-					"type": "disabled"
-				}),
-				messages::ThinkingInput::Adaptive {} => serde_json::json!({
-					"type": "adaptive"
-				}),
+			let (mut thinking_json, display) = match thinking {
+				messages::ThinkingInput::Enabled {
+					budget_tokens,
+					display,
+				} => (
+					serde_json::json!({
+						"type": "enabled",
+						"budget_tokens": budget_tokens
+					}),
+					display.as_deref(),
+				),
+				messages::ThinkingInput::Disabled {} => (
+					serde_json::json!({
+						"type": "disabled"
+					}),
+					None,
+				),
+				messages::ThinkingInput::Adaptive { display } => (
+					serde_json::json!({
+						"type": "adaptive"
+					}),
+					display.as_deref(),
+				),
 			};
+			if let Some(display) = display {
+				thinking_json["display"] = serde_json::json!(display);
+			}
 			serde_json::json!({ "thinking": thinking_json })
 		});
 		let mut upsert_additional_field = |key: &str, value: serde_json::Value| {
@@ -2120,7 +2258,7 @@ pub mod from_messages {
 	pub fn translate_error(bytes: &Bytes) -> Result<Bytes, AIError> {
 		let message = super::error_message(bytes);
 		let m = types::messages::typed::MessagesErrorResponse {
-			r#type: "".to_owned(),
+			r#type: "error".to_owned(),
 			error: types::messages::typed::MessagesError {
 				r#type: "invalid_request_error".to_string(),
 				message,
@@ -2500,7 +2638,7 @@ pub mod from_responses {
 		}
 	}
 
-	fn derive_doc_format(
+	pub(super) fn derive_doc_format(
 		media_type: Option<&str>,
 		filename: Option<&str>,
 	) -> Result<&'static str, AIError> {
@@ -2521,7 +2659,7 @@ pub mod from_responses {
 	// Bedrock document names may only contain alphanumerics, whitespace, hyphens,
 	// parentheses, and square brackets, with no consecutive whitespace. Notably this
 	// excludes periods, so "notes.txt" must be rewritten before sending.
-	fn sanitize_doc_name(filename: Option<&str>) -> String {
+	pub(super) fn sanitize_doc_name(filename: Option<&str>) -> String {
 		let Some(name) = filename else {
 			return "document".to_string();
 		};
@@ -2967,35 +3105,16 @@ pub mod from_responses {
 				},
 				InputItem::Item(Item::Reasoning(reasoning)) => {
 					// Signed reasoning replays from encrypted_content alone; clients may drop content.
-					let content: Vec<_> = match reasoning
+					// Reasoning text without that carrier has no signature, and Bedrock rejects an
+					// unsigned thinking block, so it is dropped, as when replaying Messages.
+					let content: Vec<_> = reasoning
 						.encrypted_content
 						.as_deref()
 						.and_then(ReasoningCarrier::decode)
-					{
-						Some(blocks) => blocks
-							.into_iter()
-							.map(ReasoningCarrier::into_bedrock)
-							.collect(),
-						None => reasoning
-							.content
-							.unwrap_or_default()
-							.into_iter()
-							.map(|part| {
-								let responses::ReasoningItemContent::ReasoningText(text) = part;
-								text.text
-							})
-							.map(|text| {
-								bedrock::ContentBlock::ReasoningContent(
-									bedrock::ReasoningContentBlock::Structured {
-										reasoning_text: bedrock::ReasoningText {
-											text,
-											signature: None,
-										},
-									},
-								)
-							})
-							.collect(),
-					};
+						.unwrap_or_default()
+						.into_iter()
+						.map(ReasoningCarrier::into_bedrock)
+						.collect();
 					if !content.is_empty() {
 						helpers::push_or_merge_message(
 							&mut messages,
@@ -3118,6 +3237,11 @@ pub mod from_responses {
 				ReasoningEffort::Max => Some(ThinkingEffort::Max),
 			}
 		});
+		let tool_config = if !tools.is_empty() {
+			Some(bedrock::ToolConfiguration { tools, tool_choice })
+		} else {
+			None
+		};
 		let (additional_model_request_fields, _) = super::reasoning_fields(
 			&model_id,
 			catalog,
@@ -3128,13 +3252,9 @@ pub mod from_responses {
 				.and_then(|r| r.effort.as_ref())
 				.map(|effort| serde_json::json!(effort)),
 			effort,
+			inference_config.max_tokens,
+			super::forces_tool_use(tool_config.as_ref()),
 		)?;
-
-		let tool_config = if !tools.is_empty() {
-			Some(bedrock::ToolConfiguration { tools, tool_choice })
-		} else {
-			None
-		};
 
 		let guardrail_config = if let (Some(identifier), Some(version)) =
 			(&provider.guardrail_identifier, &provider.guardrail_version)
@@ -3870,7 +3990,7 @@ pub mod from_anthropic_token_count {
 pub use helpers::filter_native_beta_header;
 
 mod helpers {
-	use std::collections::HashMap;
+	use std::collections::{HashMap, HashSet};
 	use std::sync::LazyLock;
 
 	use crate::AIError;
@@ -3879,13 +3999,15 @@ mod helpers {
 	use crate::types::responses::typed::PromptCacheBreakpointConfig;
 
 	// Betas Bedrock accepts (Runtime, Mantle, and Converse); it rejects any other value. Checked
-	// against Bedrock 2026-10-19. Native Anthropic Messages requests pass betas through unless
+	// against Bedrock 2026-11-15. Native Anthropic Messages requests pass betas through unless
 	// AGENTGATEWAY_BEDROCK_ANTHROPIC_BETA_HEADERS is set; Converse always filters.
-	const DEFAULT_ALLOWED_BETA_HEADERS: &[&str] = &[
+	pub(super) const DEFAULT_ALLOWED_BETA_HEADERS: &[&str] = &[
 		"afk-mode-2026-01-31",
 		"auto-mode-classifier-2026-07-16",
 		"claude-code-20250219",
 		"compact-2026-01-12",
+		"compact-2026-09-04",
+		"computer-use-2024-10-22",
 		"computer-use-2025-01-24",
 		"computer-use-2025-11-24",
 		"context-1m-2025-08-07",
@@ -3894,11 +4016,15 @@ mod helpers {
 		"dev-full-thinking-2025-05-14",
 		"effort-2025-11-24",
 		"fallback-credit-2026-06-01",
+		"fallback-credit-2026-07-01",
 		"fine-grained-tool-streaming-2025-05-14",
+		"inline-tools-2026-09-15",
 		"interleaved-thinking-2025-05-14",
 		"mid-conversation-output-config-2026-07-01",
 		"mid-conversation-system-2026-04-07",
+		"mid-conversation-system-clear-at-2026-08-21",
 		"mid-conversation-tool-changes-2026-07-01",
+		"model-context-window-exceeded-2025-08-26",
 		"output-128k-2025-02-19",
 		"pdfs-2024-09-25",
 		"per-turn-control-2026-07-01",
@@ -3906,6 +4032,8 @@ mod helpers {
 		"structured-outputs-2025-11-13",
 		"structured-outputs-2025-12-15",
 		"task-budgets-2026-03-13",
+		"thinking-binding-controls-2026-08-01",
+		"thinking-display-updates-2026-08-18",
 		"thinking-token-count-2026-05-13",
 		"token-counting-2024-11-01",
 		"token-efficient-tools-2025-02-19",
@@ -3914,8 +4042,17 @@ mod helpers {
 		"web-search-2025-03-05",
 	];
 	// Accepted on the Anthropic Messages APIs, but rejected by Converse.
-	const CONVERSE_UNSUPPORTED_BETA_HEADERS: &[&str] =
-		&["compact-2026-01-12", "tool-search-tool-2025-10-19"];
+	const CONVERSE_UNSUPPORTED_BETA_HEADERS: &[&str] = &[
+		"compact-2026-01-12",
+		"compact-2026-09-04",
+		"tool-search-tool-2025-10-19",
+	];
+	// First-party Anthropic betas that Bedrock splits into its own: advanced tool use is tool search
+	// plus tool use examples there (programmatic tool calling has no Bedrock beta).
+	const BEDROCK_BETA_HEADER_NAMES: &[(&str, &[&str])] = &[(
+		"advanced-tool-use-2025-11-20",
+		&["tool-search-tool-2025-10-19", "tool-examples-2025-10-29"],
+	)];
 	const ALLOWED_BETA_HEADERS_ENV: &str = "AGENTGATEWAY_BEDROCK_ANTHROPIC_BETA_HEADERS";
 	const DEFAULT_SENTINEL: &str = "default";
 
@@ -3977,8 +4114,8 @@ mod helpers {
 
 	pub fn cache_creation(usage: &bedrock::TokenUsage) -> Option<CacheCreation> {
 		(!usage.cache_details.is_empty()).then(|| CacheCreation {
-			ephemeral_5m_input_tokens: usage.cache_write_input_tokens_for("5m"),
-			ephemeral_1h_input_tokens: usage.cache_write_input_tokens_for("1h"),
+			ephemeral_5m_input_tokens: Some(usage.cache_write_input_tokens_for("5m").unwrap_or_default()),
+			ephemeral_1h_input_tokens: Some(usage.cache_write_input_tokens_for("1h").unwrap_or_default()),
 		})
 	}
 
@@ -4276,13 +4413,24 @@ mod helpers {
 		))
 	}
 
-	/// Drops `anthropic-beta` values outside the allowlist from a native Anthropic Messages request,
-	/// only when the allowlist is explicitly configured.
+	/// Drops `anthropic-beta` values from a native Anthropic Messages request: `oauth-*` (Claude Code
+	/// OAuth logins), which Bedrock rejects, and, when the allowlist is explicitly configured, values
+	/// outside it.
 	pub fn filter_native_beta_header(headers: &mut http::HeaderMap) -> Result<(), AIError> {
-		if !*FILTER_NATIVE_BETA_HEADERS {
-			return Ok(());
-		}
-		let joined = allowed_beta_headers(headers, |_| true)?.join(",");
+		let allowlist = FILTER_NATIVE_BETA_HEADERS.then(|| ALLOWED_BETA_HEADERS.as_slice());
+		filter_native_beta_header_with(headers, allowlist)
+	}
+
+	pub(super) fn filter_native_beta_header_with(
+		headers: &mut http::HeaderMap,
+		allowlist: Option<&[String]>,
+	) -> Result<(), AIError> {
+		let joined = beta_headers(headers, |f| {
+			!f.is_empty()
+				&& !f.starts_with("oauth-")
+				&& allowlist.is_none_or(|allowed| allowed.iter().any(|a| a == f))
+		})?
+		.join(",");
 		headers.remove("anthropic-beta");
 		if !joined.is_empty() {
 			let value = http::HeaderValue::from_str(&joined)
@@ -4298,19 +4446,41 @@ mod helpers {
 		headers: &http::HeaderMap,
 		filter: impl Fn(&str) -> bool,
 	) -> Result<Vec<&str>, AIError> {
+		beta_headers(headers, |feature| {
+			ALLOWED_BETA_HEADERS.iter().any(|f| f == feature) && filter(feature)
+		})
+	}
+
+	/// Comma-separated `anthropic-beta` values, across all headers, mapped to their Bedrock names,
+	/// deduplicated, and passing `filter`.
+	fn beta_headers(
+		headers: &http::HeaderMap,
+		filter: impl Fn(&str) -> bool,
+	) -> Result<Vec<&str>, AIError> {
 		let mut features = Vec::new();
+		let mut seen = HashSet::new();
 		for value in headers.get_all("anthropic-beta") {
 			let header_str = value
 				.to_str()
 				.map_err(|_| AIError::MissingField("Invalid anthropic-beta header value".into()))?;
-			features.extend(
-				header_str
-					.split(',')
-					.map(str::trim)
-					.filter(|feature| ALLOWED_BETA_HEADERS.iter().any(|f| f == feature) && filter(feature)),
-			);
+			for feature in header_str.split(',').map(str::trim) {
+				for feature in bedrock_beta_header_names(feature) {
+					if filter(feature) && seen.insert(feature) {
+						features.push(feature);
+					}
+				}
+			}
 		}
 		Ok(features)
+	}
+
+	fn bedrock_beta_header_names(feature: &str) -> impl Iterator<Item = &str> {
+		let mapped: Option<&[&str]> = BEDROCK_BETA_HEADER_NAMES
+			.iter()
+			.find(|(anthropic, _)| *anthropic == feature)
+			.map(|(_, bedrock)| *bedrock);
+		let unmapped = mapped.is_none().then_some(feature);
+		mapped.unwrap_or_default().iter().copied().chain(unmapped)
 	}
 
 	pub fn generate_anthropic_message_id() -> String {

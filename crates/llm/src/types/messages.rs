@@ -1310,9 +1310,16 @@ pub mod typed {
 	#[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
 	#[serde(rename_all = "snake_case", tag = "type")]
 	pub enum ThinkingInput {
-		Enabled { budget_tokens: u64 },
+		Enabled {
+			budget_tokens: u64,
+			#[serde(default, skip_serializing_if = "Option::is_none")]
+			display: Option<String>,
+		},
 		Disabled {},
-		Adaptive {},
+		Adaptive {
+			#[serde(default, skip_serializing_if = "Option::is_none")]
+			display: Option<String>,
+		},
 	}
 
 	#[derive(Clone, Copy, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -1428,6 +1435,8 @@ pub mod typed {
 		},
 		MessageDelta {
 			delta: MessageDelta,
+			// Absent on Bedrock's guardrail responses.
+			#[serde(default)]
 			usage: MessageDeltaUsage,
 		},
 		MessageStop,

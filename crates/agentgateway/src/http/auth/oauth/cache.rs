@@ -32,6 +32,7 @@ impl InMemoryTokenCache {
 	pub(super) async fn get_or_insert_with<F, Fut, E>(
 		&self,
 		req: &ExchangeRequest,
+		fail_closed: bool,
 		fetch: F,
 	) -> Result<SecretString, E>
 	where
@@ -39,23 +40,31 @@ impl InMemoryTokenCache {
 		Fut: Future<Output = Result<TokenEndpointResponse, E>>,
 		E: fmt::Display,
 	{
-		self
-			.entries
-			.get_or_fetch(TokenCacheKey::from(req), || async {
-				let TokenEndpointResponse {
-					access_token,
-					expires_in,
-				} = fetch().await?;
-				let ttl = cache_expiry(
-					expires_in,
-					req.subject_token.expose_secret(),
-					self.default_ttl,
-				)
-				.and_then(|expires_at| expires_at.duration_since(SystemTime::now()).ok())
-				.and_then(|ttl| ttl.checked_sub(CACHE_SAFETY_MARGIN));
-				Ok::<_, E>((access_token, ttl))
-			})
-			.await
+		let fetch = || async {
+			let TokenEndpointResponse {
+				access_token,
+				expires_in,
+			} = fetch().await?;
+			let ttl = cache_expiry(
+				expires_in,
+				req.subject_token.expose_secret(),
+				self.default_ttl,
+			)
+			.and_then(|expires_at| expires_at.duration_since(SystemTime::now()).ok())
+			.and_then(|ttl| ttl.checked_sub(CACHE_SAFETY_MARGIN));
+			Ok::<_, E>((access_token, ttl))
+		};
+		if fail_closed {
+			self
+				.entries
+				.get_or_fetch_strict(TokenCacheKey::from(req), fetch)
+				.await
+		} else {
+			self
+				.entries
+				.get_or_fetch(TokenCacheKey::from(req), fetch)
+				.await
+		}
 	}
 }
 
@@ -204,7 +213,7 @@ mod tests {
 		let calls = Arc::clone(calls);
 
 		cache
-			.get_or_insert_with(req, move || {
+			.get_or_insert_with(req, false, move || {
 				calls.fetch_add(1, Ordering::Relaxed);
 				std::future::ready(Ok::<_, Infallible>(TokenEndpointResponse {
 					access_token: access_token.into(),
