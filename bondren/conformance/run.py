@@ -916,11 +916,11 @@ def gemini_errors(lab):
 
 @stub_check
 def gemini_image(lab):
-    lab.call(fixture("image", "gemini-conformance"), "gemini-key").parsed()
+    body = fixture("image", "gemini-conformance")
+    lab.call(body, "gemini-key").parsed()
     content = upstream(lab, GEMINI)["body"]["messages"][-1]["content"]
-    if not any(part.get("type") == "image_url" for part in content if isinstance(part, dict)):
-        raise Gap("the Responses to chat-completions conversion drops input_image parts, so an image "
-                  "never reaches a Gemini model (upstream behaviour, unchanged by the fork)")
+    image_urls = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+    same(image_urls, [body["input"][0]["content"][1]["image_url"]], "upstream image URL")
 
 
 # The request_logs counts for the stub's Converse usage. Converse reports no reasoning tokens.

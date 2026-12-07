@@ -92,10 +92,8 @@ asserts:
 The stub's token endpoints accept any token and do not check its signature. Its refusal bodies
 stand in for the providers' own; the gateway never reads or relays them.
 
-A `GAP` line is a known upstream limitation that the fork does not change. It is reported, not
-failed, and the check will start passing by itself if upstream fixes it. Today there are three.
-The Responses to chat-completions conversion drops `input_image` parts, so an image never reaches
-a Gemini model. The other two are in the Responses to Converse conversion:
+A `GAP` line reports a known upstream limitation without failing the suite. The two current gaps
+are in the Responses to Converse conversion:
 
 - a function tool's `strict` flag is dropped;
 - every Bedrock error reaches the caller as `invalid_request_error` with no code. Bedrock's error
